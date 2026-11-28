@@ -12,6 +12,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   buildContextContent,
+  buildPiContextPreamble,
   CUSTOM_MESSAGE_TYPE,
   createClaudeExtension,
   formatBoundedDiffMarkdown,
@@ -749,6 +750,236 @@ test("extension keeps /claude model, effort, agent, and mode sticky while claude
       sentMessages[4].message.details.responseText,
       /deny=Edit.*cmdApproval=deny/,
     );
+  } finally {
+    await handlers.get("session_shutdown")?.(
+      { type: "session_shutdown", reason: "quit" },
+      ctx,
+    );
+  }
+});
+
+test("buildPiContextPreamble renders a bounded, redacted transcript and skips earlier Claude delegations", () => {
+  const messages = [
+    { role: "compactionSummary", summary: "We set up the repo.", timestamp: 1 },
+    { role: "user", content: "Why does login fail?", timestamp: 2 },
+    {
+      role: "assistant",
+      timestamp: 3,
+      content: [
+        { type: "thinking", thinking: "private reasoning" },
+        { type: "text", text: "Let me check auth.ts." },
+        { type: "toolCall", name: "read", arguments: { path: "src/auth.ts" } },
+        { type: "toolCall", name: "claude", arguments: { task: "old" } },
+      ],
+    },
+    {
+      role: "toolResult",
+      toolName: "read",
+      timestamp: 4,
+      content: [
+        { type: "text", text: "const key = 'sk-ant-api03-abcdefghijklmnop';" },
+      ],
+    },
+    {
+      role: "toolResult",
+      toolName: "claude",
+      timestamp: 5,
+      content: [{ type: "text", text: "OLD CLAUDE RESULT" }],
+    },
+    {
+      role: "custom",
+      customType: "claude-delegation",
+      timestamp: 6,
+      content: "OLD SLASH RESULT",
+    },
+    {
+      role: "bashExecution",
+      command: "npm test",
+      output: "1 failing",
+      exitCode: 1,
+      timestamp: 7,
+    },
+    {
+      role: "user",
+      content: [
+        { type: "text", text: "Token expiry is wrong" },
+        { type: "image" },
+      ],
+      timestamp: 8,
+    },
+  ];
+
+  const full = buildPiContextPreamble(messages);
+  assert.ok(full);
+  assert.match(
+    full.text,
+    /^<pi_conversation>\nBackground from the user's Pi coding session/,
+  );
+  assert.match(
+    full.text,
+    /Summary of earlier conversation:\nWe set up the repo\./,
+  );
+  assert.match(full.text, /User:\nWhy does login fail\?/);
+  assert.match(
+    full.text,
+    /Pi:\nLet me check auth\.ts\.\n→ read \{"path":"src\/auth\.ts"\}/,
+  );
+  assert.match(full.text, /← read result:\nconst key = 'sk-ant-<redacted>';/);
+  assert.match(full.text, /User ran \$ npm test \(exit 1\):\n1 failing/);
+  assert.match(full.text, /Token expiry is wrong\n\[image\]/);
+  assert.doesNotMatch(
+    full.text,
+    /private reasoning|OLD CLAUDE RESULT|OLD SLASH RESULT|"task":"old"|abcdefghijklmnop/,
+  );
+  assert.equal(full.messageCount, 6);
+  assert.equal(full.omittedCount, 0);
+  assert.equal(full.latestTimestamp, 8);
+
+  // Only messages newer than what the warm session already saw.
+  const delta = buildPiContextPreamble(messages, { sinceTimestamp: 7 });
+  assert.equal(delta?.messageCount, 1);
+  assert.match(
+    delta?.text ?? "",
+    /continues the Pi context shared with you earlier/,
+  );
+  assert.equal(
+    buildPiContextPreamble(messages, { sinceTimestamp: 8 }),
+    undefined,
+  );
+
+  // Newest messages win when the budget is tight.
+  const tight = buildPiContextPreamble(messages, { maxChars: 60 });
+  assert.equal(tight?.messageCount, 1);
+  assert.match(tight?.text ?? "", /\[5 earlier messages omitted\]/);
+  assert.match(tight?.text ?? "", /Token expiry is wrong/);
+});
+
+test("the /claude context toggle shares the Pi conversation once per warm session and the tool can opt in per call", async () => {
+  const handlers = new Map();
+  const sent = [];
+  let command;
+  let tool;
+  createClaudeExtension(mockSessionOptions)({
+    on(event, handler) {
+      handlers.set(event, handler);
+      return () => {};
+    },
+    registerMessageRenderer() {},
+    registerTool(value) {
+      tool = value;
+    },
+    registerCommand(_name, options) {
+      command = options;
+    },
+    sendMessage(message) {
+      sent.push(message);
+    },
+  });
+
+  const piMessages = [
+    {
+      role: "user",
+      content: "The cache key ignores the tenant id.",
+      timestamp: 10,
+    },
+    {
+      role: "assistant",
+      content: [{ type: "text", text: "Agreed, see cache.ts line 40." }],
+      timestamp: 11,
+    },
+  ];
+  const queued = [];
+  const ctx = {
+    cwd: process.cwd(),
+    mode: "tui",
+    hasUI: true,
+    signal: undefined,
+    sessionManager: {
+      buildSessionProjection: () => ({ messages: [...piMessages] }),
+    },
+    ui: {
+      notify() {},
+      async select(_title, options) {
+        const matcher = queued.shift();
+        return matcher ? options.find(matcher) : options[0];
+      },
+      async input() {
+        return undefined;
+      },
+      async editor() {
+        return undefined;
+      },
+      custom(factory) {
+        return new Promise((resolve) => {
+          let component;
+          component = factory(
+            { requestRender() {} },
+            { fg: (_c, t) => t, bg: (_c, t) => t, bold: (t) => t },
+            { matches: () => false },
+            (value) => {
+              component?.dispose?.();
+              resolve(value);
+            },
+          );
+        });
+      },
+    },
+  };
+
+  try {
+    // Off by default: only the task is sent.
+    await command.handler("plain task", ctx);
+    assert.doesNotMatch(sent[0].details.responseText, /pi_conversation/);
+    assert.equal(sent[0].details.contextMessages, undefined);
+
+    queued.push((o) => o.startsWith("Context: Task only"));
+    await command.handler("", ctx);
+
+    await command.handler("fix the cache key", ctx);
+    const first = sent[1].details;
+    assert.match(first.responseText, /<pi_conversation>/);
+    assert.match(first.responseText, /The cache key ignores the tenant id\./);
+    assert.match(first.responseText, /Task:\nfix the cache key$/);
+    assert.equal(first.contextMessages, 2);
+    assert.equal(first.task, "fix the cache key");
+    assert.match(sent[1].content, /Task: fix the cache key\n/);
+
+    // The warm session already has those messages: only the new one is sent.
+    piMessages.push({
+      role: "user",
+      content: "Also add a regression test.",
+      timestamp: 12,
+    });
+    await command.handler("continue", ctx);
+    const second = sent[2].details;
+    assert.match(second.responseText, /continues the Pi context/);
+    assert.match(second.responseText, /Also add a regression test\./);
+    assert.doesNotMatch(second.responseText, /tenant id/);
+    assert.equal(second.contextMessages, 1);
+
+    // Nothing new: no preamble at all.
+    await command.handler("again", ctx);
+    assert.doesNotMatch(sent[3].details.responseText, /pi_conversation/);
+
+    // After a reset the fresh process gets the full window again.
+    queued.push((o) => o === "Reset session");
+    await command.handler("", ctx);
+    await command.handler("after reset", ctx);
+    assert.match(
+      sent[4].details.responseText,
+      /tenant id[\s\S]*regression test/,
+    );
+
+    // Tool: context: false overrides the sticky toggle.
+    const quiet = await tool.execute(
+      "c1",
+      { task: "no ctx", context: false },
+      undefined,
+      undefined,
+      ctx,
+    );
+    assert.doesNotMatch(quiet.content[0].text, /pi_conversation/);
+    assert.equal(quiet.details.contextMessages, undefined);
   } finally {
     await handlers.get("session_shutdown")?.(
       { type: "session_shutdown", reason: "quit" },

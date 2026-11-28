@@ -554,6 +554,7 @@ test("bare /claude opens the full menu, switches effort to max, and RPC mode ski
       "Switch reasoning effort...",
       "Switch agent...",
       "Switch permission mode...",
+      "Context: Task only (switch to Include Pi conversation)",
     ]);
     assert.ok(tui.events.some(([type]) => type === "editor"));
     assert.ok(tui.events.some(([type]) => type === "message"));

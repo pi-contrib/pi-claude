@@ -8,6 +8,7 @@ import {
   defineTool,
   type ExtensionAPI,
   type ExtensionCommandContext,
+  type ExtensionContext,
   type ExtensionToolContext,
   formatSize,
   getMarkdownTheme,
@@ -46,6 +47,7 @@ import {
   PERMISSION_MODES,
   type PlanStep,
   type ReviewTarget,
+  redactSecrets,
   type TokenUsageSummary,
   type ToolPermissionDecision,
   type TurnDiffSummary,
@@ -140,6 +142,12 @@ const claudeParameters = Type.Object({
       description: "Reset the warm Claude session before running this task.",
     }),
   ),
+  context: Type.Optional(
+    Type.Boolean({
+      description:
+        "Share the recent Pi conversation with Claude as background (bounded and redacted). Defaults to the sticky /claude context setting.",
+    }),
+  ),
 });
 
 type DelegationContext = Pick<
@@ -176,6 +184,8 @@ export type ClaudeDelegationDetails = {
   costUsd?: number;
   steeredNotes?: string[];
   planReturned?: boolean;
+  contextMessages?: number;
+  contextOmitted?: number;
   responseText: string;
   durationMs?: number;
 };
@@ -322,6 +332,178 @@ export function truncateForLlm(text: string): string {
   });
   if (!truncated.truncated) return truncated.content;
   return `${truncated.content}\n\n[Output truncated: ${truncated.outputLines} of ${truncated.totalLines} lines (${formatSize(truncated.outputBytes)} of ${formatSize(truncated.totalBytes)})]`;
+}
+
+export const PI_CONTEXT_MAX_CHARS = 24_000;
+const PI_CONTEXT_MESSAGE_CHARS = 4_000;
+const PI_CONTEXT_TOOL_RESULT_CHARS = 1_500;
+const PI_CONTEXT_TOOL_ARGS_CHARS = 200;
+
+/** Minimal structural view of Pi's model-visible messages. */
+type PiContextMessage = {
+  role?: string;
+  content?: unknown;
+  timestamp?: number;
+  toolName?: string;
+  customType?: string;
+  command?: string;
+  output?: string;
+  exitCode?: number;
+  summary?: string;
+};
+
+export type PiContextPreamble = {
+  text: string;
+  messageCount: number;
+  omittedCount: number;
+  latestTimestamp?: number;
+};
+
+function clip(text: string, max: number): string {
+  const trimmed = text.trim();
+  return trimmed.length > max
+    ? `${trimmed.slice(0, max)}\n[… ${trimmed.length - max} more chars]`
+    : trimmed;
+}
+
+function contentText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((part) => {
+      const block = part as { type?: string; text?: string };
+      if (block.type === "text") return block.text ?? "";
+      if (block.type === "image") return "[image]";
+      return "";
+    })
+    .filter(Boolean)
+    .join("\n");
+}
+
+/** Render one Pi message as transcript text; undefined to skip it. */
+function renderPiMessage(message: PiContextMessage): string | undefined {
+  switch (message.role) {
+    case "user": {
+      const text = contentText(message.content);
+      return text.trim()
+        ? `User:\n${clip(text, PI_CONTEXT_MESSAGE_CHARS)}`
+        : undefined;
+    }
+    case "assistant": {
+      const parts: string[] = [];
+      for (const part of Array.isArray(message.content)
+        ? message.content
+        : []) {
+        const block = part as {
+          type?: string;
+          text?: string;
+          name?: string;
+          arguments?: unknown;
+        };
+        if (block.type === "text" && block.text?.trim()) {
+          parts.push(clip(block.text, PI_CONTEXT_MESSAGE_CHARS));
+        } else if (block.type === "toolCall" && block.name !== "claude") {
+          const args = clip(
+            JSON.stringify(block.arguments ?? {}),
+            PI_CONTEXT_TOOL_ARGS_CHARS,
+          ).replace(/\n\[… \d+ more chars\]$/, "…");
+          parts.push(`→ ${block.name ?? "tool"} ${args}`);
+        }
+      }
+      return parts.length > 0 ? `Pi:\n${parts.join("\n")}` : undefined;
+    }
+    case "toolResult": {
+      if (message.toolName === "claude") return undefined;
+      const text = contentText(message.content);
+      return text.trim()
+        ? `← ${message.toolName ?? "tool"} result:\n${clip(text, PI_CONTEXT_TOOL_RESULT_CHARS)}`
+        : undefined;
+    }
+    case "bashExecution": {
+      const exit =
+        typeof message.exitCode === "number"
+          ? ` (exit ${message.exitCode})`
+          : "";
+      return `User ran $ ${message.command ?? ""}${exit}:\n${clip(message.output ?? "", PI_CONTEXT_TOOL_RESULT_CHARS)}`;
+    }
+    case "custom": {
+      if (message.customType === CUSTOM_MESSAGE_TYPE) return undefined;
+      const text = contentText(message.content);
+      return text.trim()
+        ? `Note (${message.customType ?? "extension"}):\n${clip(text, PI_CONTEXT_TOOL_RESULT_CHARS)}`
+        : undefined;
+    }
+    case "compactionSummary":
+    case "branchSummary":
+      return message.summary?.trim()
+        ? `Summary of earlier conversation:\n${clip(message.summary, PI_CONTEXT_MESSAGE_CHARS)}`
+        : undefined;
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * Build a bounded, redacted transcript of the Pi conversation (newest messages
+ * win) to hand Claude as background. Messages at or before `sinceTimestamp`
+ * were already shared with the warm session and are skipped. Earlier Claude
+ * delegations are omitted because Claude already has them.
+ */
+export function buildPiContextPreamble(
+  messages: readonly unknown[],
+  options: { maxChars?: number; sinceTimestamp?: number } = {},
+): PiContextPreamble | undefined {
+  const maxChars = options.maxChars ?? PI_CONTEXT_MAX_CHARS;
+  const fresh = (messages as PiContextMessage[]).filter(
+    (message) =>
+      options.sinceTimestamp === undefined ||
+      typeof message.timestamp !== "number" ||
+      message.timestamp > options.sinceTimestamp,
+  );
+  const rendered: string[] = [];
+  let used = 0;
+  let omitted = 0;
+  let latestTimestamp: number | undefined;
+  for (let i = fresh.length - 1; i >= 0; i -= 1) {
+    const message = fresh[i];
+    const text = renderPiMessage(message);
+    if (typeof message.timestamp === "number") {
+      latestTimestamp = Math.max(latestTimestamp ?? 0, message.timestamp);
+    }
+    if (!text) continue;
+    if (used + text.length > maxChars) {
+      omitted = fresh
+        .slice(0, i + 1)
+        .filter((m) => renderPiMessage(m) !== undefined).length;
+      break;
+    }
+    rendered.unshift(redactSecrets(text));
+    used += text.length + 2;
+  }
+  if (rendered.length === 0) return undefined;
+  const header = [
+    "Background from the user's Pi coding session (another coding agent working in this same repository). Use it for context only; the task that follows is what to do.",
+    options.sinceTimestamp !== undefined
+      ? "This continues the Pi context shared with you earlier in this session."
+      : undefined,
+    omitted > 0 ? `[${omitted} earlier messages omitted]` : undefined,
+  ]
+    .filter(Boolean)
+    .join("\n");
+  return {
+    text: `<pi_conversation>\n${header}\n\n${rendered.join("\n\n")}\n</pi_conversation>`,
+    messageCount: rendered.length,
+    omittedCount: omitted,
+    latestTimestamp,
+  };
+}
+
+/** Prefix the task with shared Pi context, if any. */
+export function withPiContext(
+  task: string,
+  preamble: PiContextPreamble | undefined,
+): string {
+  return preamble ? `${preamble.text}\n\nTask:\n${task}` : task;
 }
 
 const PERMISSION_CHOICES: ReadonlyArray<{
@@ -957,10 +1139,17 @@ function appendExpandedDetails(
     }
   }
 
-  const cost = costLine(details.costUsd);
-  if (cost) {
+  const footer = [
+    details.contextMessages
+      ? `Shared Pi context: ${details.contextMessages} message${details.contextMessages === 1 ? "" : "s"}${details.contextOmitted ? ` (${details.contextOmitted} older omitted)` : ""}`
+      : undefined,
+    costLine(details.costUsd),
+  ].filter((line): line is string => Boolean(line));
+  if (footer.length > 0) {
     container.addChild(new Spacer(1));
-    container.addChild(new Text(theme.fg("dim", cost), 0, 0));
+    for (const line of footer) {
+      container.addChild(new Text(theme.fg("dim", line), 0, 0));
+    }
   }
 
   if (details.diff?.diff) {
@@ -996,7 +1185,13 @@ function appendExpandedDetails(
 function headerBadges(
   details: Pick<
     ClaudeDelegationDetails,
-    "model" | "effort" | "agent" | "mode" | "diff" | "tokenUsage"
+    | "model"
+    | "effort"
+    | "agent"
+    | "mode"
+    | "diff"
+    | "tokenUsage"
+    | "contextMessages"
   >,
   theme: Theme,
 ): string[] {
@@ -1009,6 +1204,7 @@ function headerBadges(
   if (modeBadge) parts.push(theme.fg("muted", modeBadge));
   const diffBadge = formatDiffBadge(details.diff);
   if (diffBadge) parts.push(theme.fg("muted", diffBadge));
+  if (details.contextMessages) parts.push(theme.fg("muted", "+ctx"));
   const tokenBadge = formatTokenCount(details.tokenUsage);
   if (tokenBadge) parts.push(theme.fg("dim", tokenBadge));
   return parts;
@@ -1048,7 +1244,8 @@ function renderMessageCard(
     details.activities.length > 0 ||
     (details.plan?.length ?? 0) > 0 ||
     Boolean(details.diff?.diff) ||
-    formatCostUsd(details.costUsd) !== undefined;
+    formatCostUsd(details.costUsd) !== undefined ||
+    Boolean(details.contextMessages);
 
   if (hasExpandableDetails) {
     if (expanded) {
@@ -1110,8 +1307,11 @@ function toDetails(
   taskLabel: string,
   result: DelegationResult,
   responseText: string,
+  preamble?: PiContextPreamble,
 ): ClaudeDelegationDetails {
   return {
+    contextMessages: preamble?.messageCount,
+    contextOmitted: preamble?.omittedCount || undefined,
     delegated: true,
     task: taskLabel,
     model: result.model,
@@ -1140,12 +1340,48 @@ export function createClaudeExtension(
     let preferredModelId: string | undefined;
     let preferredEffort: string | undefined;
     let preferredAgent: string | undefined;
+    let shareContext = false;
+    /** Newest Pi message timestamp already shared with each warm session. */
+    const sharedThrough = new WeakMap<ClaudeStreamSession, number>();
 
     const resetStickyPreferences = () => {
       permissionMode = "ask";
       preferredModelId = undefined;
       preferredEffort = undefined;
       preferredAgent = undefined;
+      shareContext = false;
+    };
+
+    /**
+     * Build the Pi-context preamble for a turn. A warm session only receives
+     * messages newer than what it already saw; a cold or temporary one gets the
+     * full bounded window.
+     */
+    const preparePiContext = (
+      session: ClaudeStreamSession,
+      ctx: Partial<Pick<ExtensionContext, "sessionManager">>,
+      enabled: boolean,
+    ): PiContextPreamble | undefined => {
+      if (!enabled) return undefined;
+      if (!session.isActive()) sharedThrough.delete(session);
+      let messages: unknown[] = [];
+      try {
+        messages = ctx.sessionManager?.buildSessionProjection().messages ?? [];
+      } catch {
+        return undefined;
+      }
+      return buildPiContextPreamble(messages, {
+        sinceTimestamp: sharedThrough.get(session),
+      });
+    };
+
+    const markPiContextShared = (
+      session: ClaudeStreamSession,
+      preamble: PiContextPreamble | undefined,
+    ): void => {
+      if (preamble?.latestTimestamp !== undefined) {
+        sharedThrough.set(session, preamble.latestTimestamp);
+      }
     };
 
     /** Non-interactive runs fall back to read-only unless they only plan. */
@@ -1248,6 +1484,7 @@ export function createClaudeExtension(
         const modeBadge = formatPermissionBadge(mode);
         if (modeBadge) parts.push(theme.fg("muted", modeBadge));
         if (args.newSession) parts.push(theme.fg("muted", "[new session]"));
+        if (args.context) parts.push(theme.fg("muted", "[+context]"));
         const previewSource =
           args.task ??
           (args.review
@@ -1494,6 +1731,10 @@ export function createClaudeExtension(
             effectiveModel,
             params.effort,
           );
+          // Reviews stay isolated; tasks may carry the Pi conversation.
+          const preamble = reviewTarget
+            ? undefined
+            : preparePiContext(session, ctx, params.context ?? shareContext);
 
           const result = reviewTarget
             ? await session.runReview({
@@ -1503,7 +1744,7 @@ export function createClaudeExtension(
                 signal: effectiveSignal,
                 onActivity: emitPartial,
               })
-            : await session.runTurn(taskLabel, {
+            : await session.runTurn(withPiContext(taskLabel, preamble), {
                 model: effectiveModel,
                 effort: effectiveEffort,
                 mode,
@@ -1519,6 +1760,7 @@ export function createClaudeExtension(
                 onActivity: emitPartial,
               });
 
+          if (!temporary) markPiContextShared(session, preamble);
           const responseText =
             result.text || `(Claude: ${formatTurnStatus(result.status)}.)`;
           const llmParts = [responseText];
@@ -1536,7 +1778,7 @@ export function createClaudeExtension(
             content: [
               { type: "text", text: truncateForLlm(llmParts.join("\n\n")) },
             ],
-            details: toDetails(taskLabel, result, responseText),
+            details: toDetails(taskLabel, result, responseText, preamble),
           };
         } catch (error) {
           const message =
@@ -1570,6 +1812,7 @@ export function createClaudeExtension(
       taskLabel: string,
       result: DelegationResult,
       ctx: ExtensionCommandContext,
+      preamble?: PiContextPreamble,
     ): void => {
       const responseText = result.text || "No response text was returned.";
       if (ctx.mode === "print") {
@@ -1580,6 +1823,7 @@ export function createClaudeExtension(
           formatAgentBadge(result.agent),
           formatPermissionBadge(result.mode),
           formatDiffBadge(result.diff),
+          preamble ? "+ctx" : undefined,
           formatTokenCount(result.tokenUsage),
           formatDuration(result.durationMs),
           result.status !== "completed"
@@ -1600,7 +1844,7 @@ export function createClaudeExtension(
           customType: CUSTOM_MESSAGE_TYPE,
           content: buildContextContent(taskLabel, result, result.mode),
           display: true,
-          details: toDetails(taskLabel, result, responseText),
+          details: toDetails(taskLabel, result, responseText, preamble),
         },
         { triggerTurn: false },
       );
@@ -1703,6 +1947,7 @@ export function createClaudeExtension(
         effectiveModel,
         undefined,
       );
+      const preamble = preparePiContext(session, ctx, shareContext);
       const result = await runWithPanel(
         session,
         task,
@@ -1716,7 +1961,7 @@ export function createClaudeExtension(
         },
         true,
         (s, signal, onActivity) =>
-          s.runTurn(task, {
+          s.runTurn(withPiContext(task, preamble), {
             model: effectiveModel,
             effort: effectiveEffort,
             mode,
@@ -1737,7 +1982,8 @@ export function createClaudeExtension(
         ctx.ui.notify("Claude delegation cancelled.", "info");
         return;
       }
-      publishSlashResult(task, result, ctx);
+      markPiContextShared(session, preamble);
+      publishSlashResult(task, result, ctx, preamble);
     };
 
     const runSlashReview = async (
@@ -2027,8 +2273,12 @@ export function createClaudeExtension(
         formatAgentBadge(preferredAgent),
         active ? "active session" : "idle",
         formatPermissionMode(permissionMode),
+        shareContext ? "+Pi context" : undefined,
       ].filter(Boolean);
 
+      const contextLabel = shareContext
+        ? "Context: Include Pi conversation (switch to Task only)"
+        : "Context: Task only (switch to Include Pi conversation)";
       const options = [
         "Delegate task...",
         "Plan task...",
@@ -2037,6 +2287,7 @@ export function createClaudeExtension(
         "Switch reasoning effort...",
         "Switch agent...",
         "Switch permission mode...",
+        contextLabel,
         ...(active ? ["Reset session"] : []),
       ];
       const choice = await ctx.ui.select(statusParts.join(" · "), options);
@@ -2058,6 +2309,15 @@ export function createClaudeExtension(
           return;
         case "Switch agent...":
           await showAgentPicker(ctx);
+          return;
+        case contextLabel:
+          shareContext = !shareContext;
+          ctx.ui.notify(
+            shareContext
+              ? "Claude will receive the recent Pi conversation as background."
+              : "Claude will receive only the task text.",
+            "info",
+          );
           return;
         case "Switch permission mode...":
           await showModePicker(ctx);

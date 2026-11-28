@@ -62,14 +62,18 @@ const READ_ONLY_DENY_RULES: readonly string[] = [
 /** Flag-setting deny rules for isolated reviews (Bash stays, filtered to git). */
 const REVIEW_DENY_RULES: readonly string[] = ["WebFetch"];
 
-/** Redact obvious credential shapes before showing any upstream text. */
-export function sanitizeExcerpt(message: string, maxLength = 120): string {
-  const redacted = message
+/** Redact obvious credential shapes while preserving line structure. */
+export function redactSecrets(text: string): string {
+  return text
     .replace(/sk-ant-[A-Za-z0-9_-]{10,}/g, "sk-ant-<redacted>")
     .replace(/sk-(?!ant-<redacted>)[A-Za-z0-9_-]{10,}/g, "sk-<redacted>")
     .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, "Bearer <redacted>")
     .replace(/oauth[^\s]*token[^\s]*/gi, "<redacted>");
-  const oneLine = redacted.replace(/\s+/g, " ").trim();
+}
+
+/** Redact obvious credential shapes before showing any upstream text. */
+export function sanitizeExcerpt(message: string, maxLength = 120): string {
+  const oneLine = redactSecrets(message).replace(/\s+/g, " ").trim();
   return oneLine.length > maxLength
     ? `${oneLine.slice(0, Math.max(0, maxLength - 3))}...`
     : oneLine;
