@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.0](https://github.com/pi-contrib/pi-claude/compare/v0.3.0...v0.4.0) (2026-11-28)
+
+
+### Features
+
+* answer Claude AskUserQuestion prompts with the pi-tui question panel ([#3](https://github.com/pi-contrib/pi-claude/issues/3)) ([ca47069](https://github.com/pi-contrib/pi-claude/commit/ca470694a23d29a420d1d8901f85e597aea33d5b))
+
 ## [0.3.0](https://github.com/pi-contrib/pi-claude/compare/v0.2.0...v0.3.0) (2026-11-28)
 
 
