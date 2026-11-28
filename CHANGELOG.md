@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.0](https://github.com/pi-contrib/pi-claude/compare/v0.2.0...v0.3.0) (2026-11-28)
+
+
+### Features
+
+* rework /claude menu around a persistent settings screen ([de6677e](https://github.com/pi-contrib/pi-claude/commit/de6677ea0a8969f833499a006f948096d12a8fc0))
+* share Pi conversation context with Claude ([7079a9d](https://github.com/pi-contrib/pi-claude/commit/7079a9de7199962c58a0fff97140e70d7937938c))
+
 ## [0.2.0](https://github.com/pi-contrib/pi-claude/compare/v0.1.0...v0.2.0) (2026-11-28)
 
 

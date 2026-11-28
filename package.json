@@ -1,6 +1,6 @@
 {
   "name": "@pi-contrib/pi-claude",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Delegate tasks, plans, and read-only code reviews from Pi to Anthropic's Claude Code CLI (claude) over stream-json — live streaming, interactive approvals and questions, mid-turn steering, and shared context",
   "license": "MIT",
   "type": "module",
