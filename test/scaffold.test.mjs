@@ -59,7 +59,13 @@ test("the package ships the stream-json client and GitHub Packages publish confi
   assert.equal(manifest.name, "@pi-contrib/pi-claude");
   assert.equal(manifest.publishConfig?.registry, "https://npm.pkg.github.com");
   assert.deepEqual(manifest.pi.extensions, ["./src/index.ts"]);
-  assert.equal(manifest.dependencies, undefined);
+  // The only runtime dependency is pi-tui, pinned to a GitHub tag so
+  // `pi install git:…` needs no GitHub Packages login.
+  assert.deepEqual(Object.keys(manifest.dependencies), ["@pi-contrib/pi-tui"]);
+  assert.match(
+    manifest.dependencies["@pi-contrib/pi-tui"],
+    /^github:pi-contrib\/pi-tui#v\d+\.\d+\.\d+$/,
+  );
 
   const npm = process.env.npm_execpath;
   assert.ok(npm, "Run package tests via npm test");

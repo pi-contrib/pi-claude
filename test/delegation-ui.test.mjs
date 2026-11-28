@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { CURSOR_MARKER } from "@earendil-works/pi-tui";
 import {
   CUSTOM_MESSAGE_TYPE,
   createClaudeExtension,
@@ -442,16 +443,16 @@ test("handleInteractiveRequest maps permissions, questions (single, multi, Other
     kind: "askUserQuestion",
     answers: {
       "Which database?": "Postgres",
-      "Which extras?": "Cache, Search, Metrics",
+      "Which extras?": "Cache; Search; Metrics",
     },
   });
   assert.equal(calls[0].opts.blockedKind, "question");
-  assert.match(calls[0].title, /Claude asks: \[DB\] Which database\?/);
+  assert.match(calls[0].title, /Claude asks \(1\/2\): \[DB\] Which database\?/);
   assert.ok(calls[0].options.includes("Postgres — Relational"));
   assert.ok(calls[1].options.includes("[ ] Cache"));
   assert.ok(calls[2].options.includes("[x] Cache"));
 
-  answers.push(null);
+  answers.push(undefined);
   assert.deepEqual(
     await handleInteractiveRequest(
       {
@@ -515,12 +516,18 @@ test("handleInteractiveRequest maps permissions, questions (single, multi, Other
 test("/claude bridges AskUserQuestion and ExitPlanMode through Pi dialogs end-to-end", async () => {
   const s = setup("tui");
   try {
-    s.selectQueue.push(
-      (o) => o.startsWith("SQLite"),
-      (o) => o.includes("Queue"),
-      (o) => o === "Done selecting",
-    );
-    await s.command.handler("[ask-question] choose", s.ctx);
+    const running = s.command.handler("[ask-question] choose", s.ctx);
+    // The first custom component is the live panel; the second is the questionnaire.
+    const panels = () =>
+      s.events.filter(([type]) => type === "custom:component");
+    await waitFor(() => panels().length >= 2, "questionnaire panel to open");
+    const questions = panels()[1][1];
+    questions.handleInput("\x1b[B");
+    questions.handleInput("\r"); // second option: SQLite
+    questions.handleInput("\x1b[B");
+    questions.handleInput(" "); // multi-select: tick Queue
+    questions.handleInput("\r");
+    await running;
     let sent = s.events.filter(([type]) => type === "message");
     assert.match(
       sent[0][1].details.responseText,
@@ -675,4 +682,121 @@ test("claude tool runs a review target and the live panel supports Ctrl+O and En
   } finally {
     await shutdown(s);
   }
+});
+
+async function waitFor(condition, what, timeoutMs = 2_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}`);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+const DOWN = "\x1b[B";
+const ENTER = "\r";
+const ESC = "\x1b";
+
+const fakeQuestionTui = {
+  terminal: { rows: 40, columns: 80 },
+  requestRender() {},
+};
+
+function tuiQuestionCtx(onPanel) {
+  return {
+    cwd: "/workspace",
+    hasUI: true,
+    mode: "tui",
+    ui: {
+      custom(factory, options) {
+        return new Promise((resolve) => {
+          const panel = factory(fakeQuestionTui, createTheme(), {}, resolve);
+          onPanel(panel, options);
+        });
+      },
+    },
+  };
+}
+
+/** Open the TUI questionnaire for `questions`; returns the panel and the reply promise. */
+function askInPanel(questions, signal) {
+  let panel;
+  let options;
+  const reply = handleInteractiveRequest(
+    { kind: "askUserQuestion", requestId: "q", questions },
+    tuiQuestionCtx((p, o) => {
+      panel = p;
+      options = o;
+    }),
+    signal,
+  );
+  const press = (...keys) => {
+    for (const key of keys) panel.handleInput(key);
+  };
+  const typeText = (text) => press(...text);
+  return { reply, panel: () => panel, options: () => options, press, typeText };
+}
+
+const DB_QUESTION = {
+  question: "Which database?",
+  header: "DB",
+  options: [
+    { label: "SQLite" },
+    {
+      label: "Postgres (Recommended)",
+      description:
+        "Relational database with strong consistency guarantees, JSON columns, and mature tooling for migrations and backups.",
+    },
+  ],
+};
+const EXTRAS_QUESTION = {
+  question: "Which extras?",
+  multiSelect: true,
+  options: [{ label: "Cache" }, { label: "Queue" }, { label: "Search" }],
+};
+
+test("AskUserQuestion goes through the pi-tui question panel, keyed by question text", async () => {
+  const q = askInPanel([DB_QUESTION, EXTRAS_QUESTION]);
+  assert.equal(q.options().overlay, true);
+  assert.equal(q.options().blocked.kind, "question");
+  const text = q.panel().render(80).join("\n");
+  assert.match(text, /Claude asks · DB · Question 1 of 2/);
+  // "(Recommended)" is split off the label, preselected, and the description is shown.
+  assert.match(text, /→ .*Postgres · recommended/);
+  assert.doesNotMatch(text, /\(Recommended\)/);
+  assert.match(text, /mature tooling for\s+migrations and backups\./);
+  q.press(ENTER); // Postgres
+  q.press(" ", DOWN, DOWN, " ", ENTER); // tick Cache and Search, confirm
+  assert.deepEqual(await q.reply, {
+    kind: "askUserQuestion",
+    answers: {
+      "Which database?": "Postgres",
+      "Which extras?": "Cache; Search",
+    },
+  });
+});
+
+test("AskUserQuestion is cancelled on Esc, on abort, and without a UI", async () => {
+  const esc = askInPanel([DB_QUESTION]);
+  esc.press(ESC);
+  assert.deepEqual(await esc.reply, {
+    kind: "askUserQuestion",
+    cancelled: true,
+  });
+
+  const controller = new AbortController();
+  const aborted = askInPanel([DB_QUESTION], controller.signal);
+  controller.abort();
+  assert.deepEqual(await aborted.reply, {
+    kind: "askUserQuestion",
+    cancelled: true,
+  });
+
+  assert.deepEqual(
+    await handleInteractiveRequest(
+      { kind: "askUserQuestion", requestId: "none", questions: [DB_QUESTION] },
+      { cwd: "/workspace", hasUI: false, mode: "print", ui: {} },
+      undefined,
+    ),
+    { kind: "askUserQuestion", cancelled: true },
+  );
 });

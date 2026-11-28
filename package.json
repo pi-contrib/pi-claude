@@ -49,5 +49,8 @@
     "@earendil-works/pi-coding-agent": "1.6.1",
     "@types/node": "22.20.7",
     "typescript": "5.9.3"
+  },
+  "dependencies": {
+    "@pi-contrib/pi-tui": "github:pi-contrib/pi-tui#v0.1.0"
   }
 }
