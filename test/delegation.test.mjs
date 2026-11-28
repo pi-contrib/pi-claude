@@ -1,0 +1,758 @@
+import assert from "node:assert/strict";
+import {
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import {
+  buildContextContent,
+  CUSTOM_MESSAGE_TYPE,
+  createClaudeExtension,
+  formatBoundedDiffMarkdown,
+  formatCostUsd,
+  formatDiffBadge,
+  formatTokenCount,
+  truncateForLlm,
+} from "../src/index.ts";
+import {
+  buildFileDiff,
+  buildReviewPrompt,
+  ClaudeStreamError,
+  ClaudeStreamSession,
+  describeToolUse,
+  formatPermissionDetails,
+  isReadOnlyGitCommand,
+  parseUnifiedDiffSummary,
+  sanitizeExcerpt,
+} from "../src/stream-json-client.ts";
+
+const mockCliPath = fileURLToPath(
+  new URL("./mock-claude-cli.mjs", import.meta.url),
+);
+const mockSessionOptions = {
+  command: process.execPath,
+  args: [mockCliPath],
+  startupTimeoutMs: 5_000,
+  turnTimeoutMs: 5_000,
+  cancelGraceMs: 1_000,
+};
+
+const allowAll = async (request) => {
+  if (request.kind === "toolPermission") {
+    return { kind: "toolPermission", decision: "accept" };
+  }
+  if (request.kind === "askUserQuestion") {
+    return { kind: "askUserQuestion", cancelled: true };
+  }
+  return { kind: "exitPlanMode", action: "returnPlan" };
+};
+
+test("sanitizeExcerpt redacts Anthropic keys, generic sk- keys, and bearer tokens", () => {
+  const text = sanitizeExcerpt(
+    "curl -H 'x-api-key: sk-ant-api03-abcdefghijklmnop' -H 'Authorization: Bearer secret123' -d sk-abcdefghijklmnop",
+    300,
+  );
+  assert.match(text, /sk-ant-<redacted>/);
+  assert.match(text, /sk-<redacted>/);
+  assert.match(text, /Bearer <redacted>/);
+  assert.doesNotMatch(text, /abcdefghijklmnop|secret123/);
+
+  const permission = formatPermissionDetails(
+    {
+      kind: "toolPermission",
+      requestId: "r1",
+      toolName: "Bash",
+      input: { command: "curl -H 'Authorization: Bearer secret123' x" },
+      description: "Fetch data",
+      blockedPath: "/workspace/app/out.txt",
+      hasSessionSuggestions: true,
+    },
+    "/workspace/app",
+  );
+  assert.equal(permission.title, "Run shell command");
+  assert.match(permission.detail ?? "", /\$ curl/);
+  assert.match(permission.detail ?? "", /Fetch data/);
+  assert.match(permission.detail ?? "", /path: out\.txt/);
+  assert.doesNotMatch(permission.detail ?? "", /secret123/);
+});
+
+test("describeToolUse labels Claude tools, subagents, and MCP tools", () => {
+  const cwd = "/workspace/app";
+  assert.equal(
+    describeToolUse("Read", { file_path: "/workspace/app/src/a.ts" }, cwd),
+    "Read src/a.ts",
+  );
+  assert.equal(
+    describeToolUse("Bash", { command: "npm test" }, cwd),
+    "$ npm test",
+  );
+  assert.equal(
+    describeToolUse(
+      "Agent",
+      { subagent_type: "Explore", description: "Find configs" },
+      cwd,
+    ),
+    "◈ Explore: Find configs",
+  );
+  assert.equal(
+    describeToolUse("mcp__github__create_issue", {}, cwd),
+    "github/create_issue",
+  );
+});
+
+test("tool labels shorten paths relative to a symlinked cwd", () => {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), "pi-claude-")));
+  try {
+    const real = join(base, "real");
+    const link = join(base, "link");
+    mkdirSync(real);
+    symlinkSync(real, link);
+    // Claude reports real paths (e.g. /private/tmp) while Pi's cwd may be a symlink.
+    assert.equal(
+      describeToolUse("Read", { file_path: join(real, "src/a.ts") }, link),
+      "Read src/a.ts",
+    );
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("isReadOnlyGitCommand allows only single read-only git inspection commands", () => {
+  for (const ok of [
+    "git diff",
+    "git diff --staged",
+    "git --no-pager log --oneline -5",
+    "git show abc123",
+    "git status --porcelain",
+    "git merge-base HEAD main",
+    "git ls-files --others --exclude-standard",
+  ]) {
+    assert.equal(isReadOnlyGitCommand(ok), true, ok);
+  }
+  for (const bad of [
+    "git diff && rm -rf build",
+    "git diff; touch x",
+    "git diff --output=/tmp/x",
+    "git log | sh",
+    "git commit -m x",
+    "git push",
+    "git checkout main",
+    "git -c core.pager=sh diff",
+    "rm -rf .",
+    "git diff $(whoami)",
+  ]) {
+    assert.equal(isReadOnlyGitCommand(bad), false, bad);
+  }
+});
+
+test("buildReviewPrompt targets each review type and keeps reviews read-only", () => {
+  assert.match(
+    buildReviewPrompt({ type: "uncommittedChanges" }),
+    /git diff --staged/,
+  );
+  assert.match(
+    buildReviewPrompt({ type: "baseBranch", branch: "main" }),
+    /git merge-base HEAD main/,
+  );
+  assert.match(
+    buildReviewPrompt({ type: "commit", sha: "abc1234", title: "Fix" }),
+    /git show abc1234/,
+  );
+  const custom = buildReviewPrompt({
+    type: "custom",
+    instructions: "Check auth",
+  });
+  assert.match(custom, /^Check auth/);
+  assert.match(custom, /strictly read-only/);
+  assert.match(custom, /P0/);
+});
+
+test("truncateForLlm and buildContextContent cap large responses safely", () => {
+  const huge = "x".repeat(80_000);
+  const truncated = truncateForLlm(huge);
+  assert.ok(Buffer.byteLength(truncated, "utf8") < 60_000);
+  assert.match(truncated, /Output truncated/);
+
+  const ctx = buildContextContent(
+    "Review repo",
+    {
+      text: "Looks good",
+      model: "Opus 5.5",
+      effort: "max",
+      agent: "Explore",
+      status: "completed",
+    },
+    "readOnly",
+  );
+  assert.match(
+    ctx,
+    /<claude_delegation model="Opus 5\.5" effort="max" agent="Explore" mode="readOnly" status="completed">/,
+  );
+  assert.match(ctx, /Task: Review repo/);
+  assert.match(ctx, /Looks good/);
+});
+
+test("buildFileDiff prefers structuredPatch, handles new files, and falls back to Edit input", () => {
+  const cwd = "/workspace/app";
+  const fromPatch = buildFileDiff(
+    "Edit",
+    {
+      file_path: "/workspace/app/src/a.ts",
+      old_string: "old",
+      new_string: "new",
+    },
+    {
+      filePath: "/workspace/app/src/a.ts",
+      structuredPatch: [
+        {
+          oldStart: 3,
+          oldLines: 1,
+          newStart: 3,
+          newLines: 2,
+          lines: ["-old", "+new1", "+new2"],
+        },
+      ],
+    },
+    cwd,
+  );
+  assert.match(fromPatch, /--- a\/src\/a\.ts/);
+  assert.match(fromPatch, /@@ -3,1 \+3,2 @@/);
+
+  const created = buildFileDiff(
+    "Write",
+    { file_path: "/workspace/app/new.txt", content: "a\nb\n" },
+    {
+      type: "create",
+      filePath: "/workspace/app/new.txt",
+      content: "a\nb\n",
+      structuredPatch: [],
+    },
+    cwd,
+  );
+  assert.match(created, /--- \/dev\/null/);
+  assert.match(created, /\+a\n\+b/);
+
+  const fallback = buildFileDiff(
+    "Edit",
+    { file_path: "/workspace/app/b.ts", old_string: "x", new_string: "y" },
+    undefined,
+    cwd,
+  );
+  const summary = parseUnifiedDiffSummary(fallback);
+  assert.deepEqual(summary?.files, ["b.ts"]);
+  assert.equal(summary?.added, 1);
+  assert.equal(summary?.removed, 1);
+});
+
+test("ClaudeStreamSession discovers models/agents, separates commentary from the final answer, tracks thinking, todos, subagents, diffs, usage, and cost", async () => {
+  const session = new ClaudeStreamSession(process.cwd(), mockSessionOptions);
+  try {
+    const plans = [];
+    const result = await session.runTurn(
+      "[with-todos] [with-subagent] [with-diff] Hello",
+      {
+        onInteractive: allowAll,
+        onActivity: (a) => {
+          if (a.plan.length > 0) plans.push(a.plan);
+        },
+      },
+    );
+
+    assert.deepEqual(
+      session.getAvailableModels().map((m) => m.value),
+      ["default", "opus", "sonnet", "haiku"],
+    );
+    assert.deepEqual(
+      session.getAvailableAgents().map((a) => a.name),
+      ["Explore", "Plan", "security-reviewer"],
+    );
+    assert.equal(session.getModelDisplayName("default"), "Opus 5.5");
+
+    assert.match(
+      result.text,
+      /^Turn 1 \(model=default effort=none mode=default/,
+    );
+    assert.doesNotMatch(result.text, /Checking package\.json first/);
+    assert.doesNotMatch(result.text, /SUBAGENT SECRET TEXT/);
+    assert.equal(result.model, "Opus 5.5");
+
+    assert.ok(
+      result.activities.some(
+        (a) =>
+          a.includes("Thought") && a.includes("Inspecting repository files"),
+      ),
+    );
+    assert.ok(
+      result.activities.some((a) =>
+        a.includes("Checking package.json first..."),
+      ),
+    );
+    assert.ok(
+      result.activities.some((a) => a === "● Ran ($ cat package.json)"),
+    );
+    assert.ok(
+      result.activities.some((a) =>
+        a.includes("◈ Subagent Explore started: Find config files"),
+      ),
+    );
+    assert.ok(
+      result.activities.some((a) => a.includes("◈ Subagent Explore completed")),
+    );
+    assert.ok(
+      !result.activities.some((a) => a.includes("SUBAGENT SECRET TEXT")),
+    );
+
+    assert.ok(plans.length > 0);
+    assert.deepEqual(
+      result.plan.map((p) => p.status),
+      ["completed", "inProgress", "pending"],
+    );
+
+    assert.deepEqual(result.diff?.files, ["src/index.ts"]);
+    assert.equal(result.diff?.added, 2);
+    assert.equal(result.diff?.removed, 1);
+    assert.equal(result.tokenUsage?.totalTokens, 14200);
+    assert.equal(result.tokenUsage?.cachedInputTokens, 9000);
+    assert.equal(result.costUsd, 0.0185);
+  } finally {
+    await session.close();
+  }
+});
+
+test("ClaudeStreamSession applies model, effort, and permission mode only when they change, and read-only mode hard-denies mutating tools", async () => {
+  const session = new ClaudeStreamSession(process.cwd(), mockSessionOptions);
+  try {
+    const first = await session.runTurn("first", {
+      model: "sonnet",
+      effort: "max",
+      mode: "acceptEdits",
+    });
+    assert.match(
+      first.text,
+      /model=sonnet effort=max mode=acceptEdits deny=none/,
+    );
+    assert.equal(first.model, "Sonnet 5.5");
+
+    // Haiku does not support max: effort is dropped rather than sent.
+    const second = await session.runTurn("second", {
+      model: "haiku",
+      effort: "max",
+      mode: "plan",
+    });
+    assert.match(second.text, /model=haiku effort=none mode=plan/);
+
+    const seen = [];
+    const readOnly = await session.runTurn("[need-readonly-write] audit", {
+      mode: "readOnly",
+      onInteractive: async (request) => {
+        seen.push(request);
+        return { kind: "toolPermission", decision: "accept" };
+      },
+    });
+    assert.equal(seen.length, 0);
+    assert.match(
+      readOnly.text,
+      /mode=default deny=Edit,Write,MultiEdit,NotebookEdit,Bash,WebFetch/,
+    );
+    assert.match(readOnly.text, /writeApproval=deny \(flag-deny\)/);
+    assert.ok(
+      readOnly.activities.some((a) => a.startsWith("● Declined (Write")),
+    );
+
+    // Leaving read-only clears the deny rules again.
+    const after = await session.runTurn("after", { mode: "ask" });
+    assert.match(after.text, /mode=default deny=none/);
+  } finally {
+    await session.close();
+  }
+});
+
+test("ClaudeStreamSession pauses the turn deadline during approvals and forces session-only permission rules", async () => {
+  const session = new ClaudeStreamSession(process.cwd(), {
+    ...mockSessionOptions,
+    turnTimeoutMs: 300,
+  });
+  try {
+    const seen = [];
+    const result = await session.runTurn("[need-cmd-approval] run tests", {
+      onInteractive: async (request) => {
+        seen.push(request);
+        await new Promise((resolve) => setTimeout(resolve, 450));
+        return { kind: "toolPermission", decision: "acceptForSession" };
+      },
+    });
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0].kind, "toolPermission");
+    assert.equal(seen[0].toolName, "Bash");
+    assert.equal(seen[0].hasSessionSuggestions, true);
+    assert.match(result.text, /cmdApproval=allow dest=session/);
+    assert.ok(result.activities.some((a) => a === "● Ran ($ npm test)"));
+  } finally {
+    await session.close();
+  }
+});
+
+test("ClaudeStreamSession bridges AskUserQuestion answers, ExitPlanMode choices, and fails closed on elicitation", async () => {
+  const session = new ClaudeStreamSession(process.cwd(), mockSessionOptions);
+  try {
+    const questions = await session.runTurn("[ask-question] pick", {
+      onInteractive: async (request) => {
+        assert.equal(request.kind, "askUserQuestion");
+        assert.equal(request.questions.length, 2);
+        assert.equal(request.questions[1].multiSelect, true);
+        return {
+          kind: "askUserQuestion",
+          answers: {
+            "Which database?": "Postgres",
+            "Which extras?": "Cache, Queue",
+          },
+        };
+      },
+    });
+    assert.match(
+      questions.text,
+      /answers=\{"Which database\?":"Postgres","Which extras\?":"Cache, Queue"\}/,
+    );
+
+    const returned = await session.runTurn("[exit-plan] plan it", {
+      mode: "plan",
+      onInteractive: async (request) => {
+        assert.equal(request.kind, "exitPlanMode");
+        return { kind: "exitPlanMode", action: "returnPlan" };
+      },
+    });
+    assert.equal(returned.planReturned, true);
+    assert.equal(returned.diff, undefined);
+    assert.ok(!returned.activities.some((a) => a.includes("ToolSearch")));
+    assert.equal(returned.text, "# Plan\n\n1. Add README\n2. Add tests");
+
+    const revised = await session.runTurn("[exit-plan] plan again", {
+      mode: "plan",
+      onInteractive: async () => ({
+        kind: "exitPlanMode",
+        action: "revise",
+        feedback: "add docs",
+      }),
+    });
+    assert.match(revised.text, /plan=deny:.*Feedback: add docs/);
+
+    const approved = await session.runTurn("[exit-plan] go", {
+      mode: "plan",
+      onInteractive: async () => ({
+        kind: "exitPlanMode",
+        action: "approveAndExecute",
+      }),
+    });
+    assert.match(approved.text, /plan=approved/);
+
+    // Plan mode is re-applied on the next plan turn after Claude left it.
+    const again = await session.runTurn("plan mode check", { mode: "plan" });
+    assert.match(again.text, /mode=plan/);
+
+    const elicitation = await session.runTurn("[need-elicitation] tools", {});
+    assert.match(elicitation.text, /elicit=decline/);
+  } finally {
+    await session.close();
+  }
+});
+
+test("ClaudeStreamSession interrupts gracefully, keeps the warm process, and supports mid-turn steering", async () => {
+  const session = new ClaudeStreamSession(process.cwd(), mockSessionOptions);
+  try {
+    const ac = new AbortController();
+    await assert.rejects(
+      () =>
+        session.runTurn("[slow] long work", {
+          signal: ac.signal,
+          onActivity: (a) => {
+            if (a.phase === "tool" && !ac.signal.aborted) ac.abort();
+          },
+        }),
+      (error) => error instanceof ClaudeStreamError && error.cancelled,
+    );
+    assert.equal(session.isActive(), true);
+
+    let steered = false;
+    const result = await session.runTurn("[wait-steer] keep going", {
+      onActivity: (a) => {
+        if (!steered && a.steerable) {
+          steered = true;
+          void session.steerTurn("focus on unit tests");
+        }
+      },
+    });
+    assert.match(result.text, /^Turn 2 /);
+    assert.match(result.text, /steered=focus on unit tests/);
+    assert.deepEqual(result.steeredNotes, ["focus on unit tests"]);
+    assert.ok(
+      result.activities.some((a) =>
+        a.includes("↳ Steered: focus on unit tests"),
+      ),
+    );
+
+    await assert.rejects(
+      () => session.steerTurn("too late"),
+      ClaudeStreamError,
+    );
+  } finally {
+    await session.close();
+  }
+});
+
+test("ClaudeStreamSession maps CLI auth failures to a sign-in hint", async () => {
+  const session = new ClaudeStreamSession(process.cwd(), mockSessionOptions);
+  try {
+    await assert.rejects(
+      () => session.runTurn("[auth-fail] hi", {}),
+      /claude auth login/,
+    );
+  } finally {
+    await session.close();
+  }
+});
+
+test("runReview uses an isolated read-only process with disallowed tools and a git-only command filter", async () => {
+  const session = new ClaudeStreamSession(process.cwd(), mockSessionOptions);
+  try {
+    const warm = await session.runTurn("warm up", {});
+    assert.match(warm.text, /^Turn 1 /);
+
+    const review = await session.runReview({
+      target: { type: "custom", instructions: "[review-git] check" },
+      model: "opus",
+      effort: "high",
+    });
+    assert.match(
+      review.text,
+      /^Turn 1 \(model=opus effort=high mode=default deny=WebFetch /,
+    );
+    assert.match(
+      review.text,
+      /review disallowed=Edit,Write,MultiEdit,NotebookEdit,AskUserQuestion,ExitPlanMode/,
+    );
+    assert.match(review.text, /git=allow chained=deny edit=deny\(flag\)/);
+    assert.equal(review.mode, "readOnly");
+
+    // The warm session is untouched and continues its own conversation.
+    const next = await session.runTurn("still warm", {});
+    assert.match(next.text, /^Turn 2 /);
+  } finally {
+    await session.close();
+  }
+});
+
+test("formatters handle diff, tokens, cost, and plan metadata in LLM context", () => {
+  const diff = parseUnifiedDiffSummary(
+    "diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1,2 @@\n-old\n+new1\n+new2\n",
+  );
+  assert.equal(formatDiffBadge(diff), "+2 -1");
+  assert.equal(
+    formatTokenCount({
+      totalTokens: 14200,
+      inputTokens: 10000,
+      cachedInputTokens: 0,
+      outputTokens: 4200,
+    }),
+    "14.2k tok",
+  );
+  assert.equal(formatCostUsd(0.0185), "$0.0185");
+  assert.equal(formatCostUsd(0), undefined);
+  assert.match(formatBoundedDiffMarkdown("1\n2\n3\n4", 2), /2 more diff lines/);
+
+  const ctx = buildContextContent(
+    "Plan auth",
+    {
+      text: "# Plan",
+      model: "Opus 5.5",
+      status: "completed",
+      diff,
+      steeredNotes: ["Focus on src/a.ts"],
+      planReturned: true,
+    },
+    "plan",
+  );
+  assert.match(ctx, /mode="plan"/);
+  assert.match(ctx, /has not been implemented/);
+  assert.match(ctx, /Steering notes: Focus on src\/a\.ts/);
+  assert.match(ctx, /Changed files \(\+2 -1\): src\/a\.ts/);
+});
+
+test("extension keeps /claude model, effort, agent, and mode sticky while claude tool overrides are single-turn", async () => {
+  const handlers = new Map();
+  const sentMessages = [];
+  let command;
+  let tool;
+  createClaudeExtension(mockSessionOptions)({
+    on(event, handler) {
+      handlers.set(event, handler);
+      return () => {};
+    },
+    registerMessageRenderer() {},
+    registerTool(value) {
+      tool = value;
+    },
+    registerCommand(_name, options) {
+      command = options;
+    },
+    sendMessage(message, options) {
+      sentMessages.push({ message, options });
+    },
+  });
+
+  const selectCalls = [];
+  const queued = [];
+  const theme = { fg: (_c, t) => t, bg: (_c, t) => t, bold: (t) => t };
+  const ctx = {
+    cwd: process.cwd(),
+    mode: "tui",
+    hasUI: true,
+    signal: undefined,
+    ui: {
+      theme,
+      notify() {},
+      async select(title, options, opts) {
+        selectCalls.push({ title, options, opts });
+        const matcher = queued.shift();
+        if (matcher === undefined) return options[0];
+        if (matcher === null) return undefined;
+        return typeof matcher === "function" ? options.find(matcher) : matcher;
+      },
+      async input() {
+        return undefined;
+      },
+      async editor() {
+        return undefined;
+      },
+      custom(factory) {
+        return new Promise((resolve) => {
+          let component;
+          component = factory(
+            { requestRender() {} },
+            theme,
+            { matches: () => false },
+            (value) => {
+              component?.dispose?.();
+              resolve(value);
+            },
+          );
+        });
+      },
+    },
+  };
+
+  try {
+    // 1. Esc on a permission prompt declines that tool without aborting the turn.
+    queued.push(null);
+    await command.handler("[need-cmd-approval] check", ctx);
+    assert.equal(selectCalls[0].opts?.blockedKind, "permission");
+    assert.match(selectCalls[0].title, /npm test/);
+    assert.deepEqual(selectCalls[0].options, [
+      "Allow once",
+      "Allow for session",
+      "Decline",
+      "Cancel turn",
+    ]);
+    assert.equal(sentMessages.length, 1);
+    assert.equal(sentMessages[0].message.customType, CUSTOM_MESSAGE_TYPE);
+    assert.deepEqual(sentMessages[0].options, { triggerTurn: false });
+    assert.match(
+      sentMessages[0].message.details.responseText,
+      /cmdApproval=deny/,
+    );
+
+    // 2. Sticky settings via the menu: model sonnet, effort max, mode accept edits, agent Explore.
+    queued.push(
+      (o) => o === "Switch model...",
+      (o) => o.includes("[sonnet]"),
+    );
+    await command.handler("", ctx);
+    queued.push(
+      (o) => o === "Switch reasoning effort...",
+      (o) => o.startsWith("max"),
+    );
+    await command.handler("", ctx);
+    queued.push(
+      (o) => o === "Switch permission mode...",
+      (o) => o.startsWith("Accept edits"),
+    );
+    await command.handler("", ctx);
+    queued.push(
+      (o) => o === "Switch agent...",
+      (o) => o.startsWith("Explore"),
+    );
+    await command.handler("", ctx);
+
+    await command.handler("sticky", ctx);
+    assert.match(
+      sentMessages[1].message.details.responseText,
+      /model=sonnet effort=max mode=acceptEdits deny=none agent=Explore\): sticky/,
+    );
+    assert.equal(sentMessages[1].message.details.agent, "Explore");
+    assert.equal(sentMessages[1].message.details.mode, "acceptEdits");
+
+    // 3. Tool overrides are single-turn; an agent override runs in a separate process.
+    const override = await tool.execute(
+      "call-1",
+      {
+        task: "quick",
+        model: "haiku",
+        effort: "low",
+        agent: "Plan",
+        readOnly: true,
+      },
+      undefined,
+      undefined,
+      ctx,
+    );
+    assert.equal(override.isError, undefined);
+    assert.match(
+      override.content[0].text,
+      /^Turn 1 \(model=haiku effort=low mode=default deny=Edit.* agent=Plan\)/,
+    );
+
+    // 4. Reset + tree rewind keep sticky preferences.
+    queued.push((o) => o === "Reset session");
+    await command.handler("", ctx);
+    await handlers.get("session_tree")?.(
+      { oldLeafId: "a", newLeafId: "b" },
+      ctx,
+    );
+    await command.handler("after reset", ctx);
+    assert.match(
+      sentMessages[2].message.details.responseText,
+      /^Turn 1 \(model=sonnet effort=max mode=acceptEdits deny=none agent=Explore\)/,
+    );
+
+    // 5. Plan task... runs in plan mode and returns the plan to Pi.
+    ctx.ui.editor = async () => "Design caching";
+    queued.push((o) => o === "Plan task...");
+    await command.handler("", ctx);
+    assert.match(sentMessages[3].message.details.responseText, /mode=plan/);
+    assert.equal(sentMessages[3].message.details.mode, "plan");
+
+    // 6. Read-only mode via menu never prompts.
+    queued.push(
+      (o) => o === "Switch permission mode...",
+      (o) => o.startsWith("Read-only"),
+    );
+    await command.handler("", ctx);
+    const before = selectCalls.length;
+    await command.handler("[need-cmd-approval] audit", ctx);
+    assert.equal(selectCalls.length, before);
+    assert.match(
+      sentMessages[4].message.details.responseText,
+      /deny=Edit.*cmdApproval=deny/,
+    );
+  } finally {
+    await handlers.get("session_shutdown")?.(
+      { type: "session_shutdown", reason: "quit" },
+      ctx,
+    );
+  }
+});

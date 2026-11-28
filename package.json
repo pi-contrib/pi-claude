@@ -1,0 +1,53 @@
+{
+  "name": "@pi-contrib/pi-claude",
+  "version": "0.1.0",
+  "description": "Delegate tasks, plans, and read-only code reviews from Pi to Anthropic's Claude Code CLI (claude) over stream-json — live streaming, interactive approvals and questions, mid-turn steering, and shared context",
+  "license": "MIT",
+  "type": "module",
+  "repository": "https://github.com/pi-contrib/pi-claude.git",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "pi",
+    "claude",
+    "claude-code",
+    "anthropic",
+    "stream-json",
+    "coding-agent",
+    "code-review",
+    "developer-tools"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "files": [
+    "src/index.ts",
+    "src/stream-json-client.ts",
+    "CHANGELOG.md"
+  ],
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  },
+  "publishConfig": {
+    "registry": "https://npm.pkg.github.com"
+  },
+  "scripts": {
+    "check": "tsc --noEmit",
+    "lint": "biome check src test biome.json package.json tsconfig.json",
+    "format": "biome check --write src test biome.json package.json tsconfig.json",
+    "test": "node --experimental-strip-types --test test/*.test.mjs"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "^1.6.1",
+    "@earendil-works/pi-coding-agent": "^1.6.1"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.9",
+    "@earendil-works/pi-ai": "1.6.1",
+    "@earendil-works/pi-coding-agent": "1.6.1",
+    "@types/node": "22.20.7",
+    "typescript": "5.9.3"
+  }
+}
