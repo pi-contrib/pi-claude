@@ -33,9 +33,9 @@ import {
   type TUI,
   truncateToWidth,
 } from "@earendil-works/pi-tui";
+import { askQuestions, splitRecommended } from "@pi-contrib/pi-tui";
 import { type Static, Type } from "typebox";
 import {
-  type AskUserQuestionItem,
   type ClaudePermissionMode,
   ClaudeStreamError,
   ClaudeStreamSession,
@@ -68,8 +68,6 @@ const LIVE_ACTIVITY_LINES = 4;
 const LIVE_PLAN_LINES = 5;
 const EXPANDED_DIFF_MAX_LINES = 80;
 const PLAN_PREVIEW_LINES = 24;
-const OTHER_ANSWER = "Other (type custom answer)...";
-const DONE_SELECTING = "Done selecting";
 
 const reviewTargetSchema = Type.Object({
   target: Type.Union([
@@ -1248,80 +1246,6 @@ async function promptToolPermission(
   };
 }
 
-function formatOptionLabel(option: {
-  label: string;
-  description?: string;
-}): string {
-  return option.description?.trim()
-    ? `${option.label} — ${formatCompactLine(option.description, 90)}`
-    : option.label;
-}
-
-async function askOneQuestion(
-  question: AskUserQuestionItem,
-  ctx: DelegationContext,
-  signal: AbortSignal | undefined,
-): Promise<string | undefined> {
-  const header = question.header ? `[${question.header}] ` : "";
-  const title = `Claude asks: ${header}${question.question}`;
-  const labels = question.options.map(formatOptionLabel);
-
-  if (question.multiSelect) {
-    const chosen = new Set<number>();
-    for (;;) {
-      const entries = question.options.map(
-        (_, index) => `${chosen.has(index) ? "[x]" : "[ ]"} ${labels[index]}`,
-      );
-      const selected = await ctx.ui.select(
-        `${title}\n(select all that apply)`,
-        [...entries, OTHER_ANSWER, DONE_SELECTING],
-        { signal, blockedKind: "question" },
-      );
-      if (!selected) return undefined;
-      if (selected === DONE_SELECTING) {
-        if (chosen.size === 0) continue;
-        return [...chosen]
-          .sort((a, b) => a - b)
-          .map((index) => question.options[index]?.label ?? "")
-          .join(", ");
-      }
-      if (selected === OTHER_ANSWER) {
-        const custom = await ctx.ui.input(title, "Type your answer...", {
-          signal,
-          blockedKind: "question",
-        });
-        if (custom == null) continue;
-        const values = [...chosen]
-          .sort((a, b) => a - b)
-          .map((index) => question.options[index]?.label ?? "");
-        if (custom.trim()) values.push(custom.trim());
-        if (values.length > 0) return values.join(", ");
-        continue;
-      }
-      const index = entries.indexOf(selected);
-      if (index >= 0) {
-        if (chosen.has(index)) chosen.delete(index);
-        else chosen.add(index);
-      }
-    }
-  }
-
-  const selected = await ctx.ui.select(title, [...labels, OTHER_ANSWER], {
-    signal,
-    blockedKind: "question",
-  });
-  if (!selected) return undefined;
-  if (selected === OTHER_ANSWER) {
-    const custom = await ctx.ui.input(title, "Type your answer...", {
-      signal,
-      blockedKind: "question",
-    });
-    return custom?.trim() || undefined;
-  }
-  const index = labels.indexOf(selected);
-  return index >= 0 ? question.options[index]?.label : selected;
-}
-
 function formatPlanPreview(plan: string): string {
   const lines = plan.replace(/\r/g, "").trim().split("\n");
   if (lines.length <= PLAN_PREVIEW_LINES) return lines.join("\n");
@@ -1341,18 +1265,28 @@ export async function handleInteractiveRequest(
   }
 
   if (request.kind === "askUserQuestion") {
-    if (signal?.aborted || !ctx.hasUI) {
-      return { kind: "askUserQuestion", cancelled: true };
-    }
-    const answers: Record<string, string> = {};
-    for (const question of request.questions) {
-      const answer = await askOneQuestion(question, ctx, signal);
-      if (answer === undefined) {
-        return { kind: "askUserQuestion", cancelled: true };
-      }
-      answers[question.question] = answer;
-    }
-    return { kind: "askUserQuestion", answers };
+    // Claude keys AskUserQuestion answers by the question text.
+    const answers = await askQuestions(
+      ctx,
+      request.questions.map((question) => ({
+        id: question.question,
+        question: question.question,
+        header: question.header,
+        multiSelect: question.multiSelect,
+        options: question.options.map((option) => ({
+          ...splitRecommended(option.label),
+          description: option.description,
+        })),
+      })),
+      { agentName: "Claude", signal },
+    );
+    if (!answers) return { kind: "askUserQuestion", cancelled: true };
+    return {
+      kind: "askUserQuestion",
+      answers: Object.fromEntries(
+        answers.map(({ id, answer }) => [id, answer]),
+      ),
+    };
   }
 
   if (signal?.aborted) return { kind: "exitPlanMode", action: "cancel" };
