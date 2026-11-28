@@ -51,6 +51,7 @@ function setup(mode = "tui", options = mockSessionOptions) {
   let messageRenderer;
   const lifecycle = new Map();
   const selectQueue = [];
+  const settingsScripts = [];
 
   createClaudeExtension(options)({
     on(event, handler) {
@@ -110,6 +111,13 @@ function setup(mode = "tui", options = mockSessionOptions) {
           };
           component = factory(fakeTui, theme, keybindings, done);
           events.push(["custom:component", component]);
+          if (component.render(100).join("\n").includes("Claude settings")) {
+            const script = settingsScripts.shift() ?? ["\x1b"];
+            setTimeout(() => {
+              if (typeof script === "function") script(component);
+              else for (const key of script) component.handleInput(key);
+            }, 0);
+          }
         });
       },
     },
@@ -124,6 +132,7 @@ function setup(mode = "tui", options = mockSessionOptions) {
     messageRenderer,
     lifecycle,
     selectQueue,
+    settingsScripts,
   };
 }
 
@@ -541,7 +550,10 @@ test("/claude bridges AskUserQuestion and ExitPlanMode through Pi dialogs end-to
   }
 });
 
-test("bare /claude opens the full menu, switches effort to max, and RPC mode skips ctx.ui.custom", async () => {
+test("bare /claude opens an action menu; Settings is a persistent SettingsList screen; RPC mode skips ctx.ui.custom", async () => {
+  const DOWN = "\x1b[B";
+  const ENTER = "\r";
+  const ESC = "\x1b";
   const tui = setup("tui");
   try {
     await tui.command.handler("", tui.ctx);
@@ -550,40 +562,50 @@ test("bare /claude opens the full menu, switches effort to max, and RPC mode ski
       "Delegate task...",
       "Plan task...",
       "Run code review...",
-      "Switch model...",
-      "Switch reasoning effort...",
-      "Switch agent...",
-      "Switch permission mode...",
-      "Context: Task only (switch to Include Pi conversation)",
+      "Settings...",
     ]);
+    assert.match(menu[1], /^Claude · Ask · idle$/);
     assert.ok(tui.events.some(([type]) => type === "editor"));
     assert.ok(tui.events.some(([type]) => type === "message"));
 
-    tui.selectQueue.push(
-      (o) => o === "Switch reasoning effort...",
-      (o) => o === "max",
-    );
+    // One settings visit: cycle effort to max, open the Agent picker, back out.
+    const screens = [];
+    tui.selectQueue.push((o) => o === "Settings...", null);
+    tui.settingsScripts.push((panel) => {
+      screens.push(panel.render(100).join("\n"));
+      panel.handleInput(DOWN); // Reasoning effort
+      for (let i = 0; i < 5; i += 1) panel.handleInput(ENTER);
+      screens.push(panel.render(100).join("\n"));
+      panel.handleInput(DOWN); // Permission mode
+      panel.handleInput(DOWN); // Agent
+      panel.handleInput(ENTER);
+      screens.push(panel.render(100).join("\n"));
+      panel.handleInput(ESC); // back to the list, still open
+      screens.push(panel.render(100).join("\n"));
+      panel.handleInput(ESC); // close settings
+    });
     await tui.command.handler("", tui.ctx);
-    const effortMenu = tui.events.filter(([type]) => type === "select").at(-1);
-    assert.deepEqual(effortMenu[2], [
-      "Default (Claude settings) (current)",
-      "low",
-      "medium",
-      "high",
-      "xhigh",
-      "max",
-    ]);
-    assert.ok(
-      tui.events.some(
-        ([type, msg]) => type === "notify" && /effort set to max/.test(msg),
-      ),
+
+    const [initial, afterEffort, agentPicker, backToList] = screens;
+    assert.match(initial, /Claude settings/);
+    assert.match(initial, /Model\s+Default \(Opus 5\.5\)/);
+    assert.match(initial, /Reasoning effort\s+default/);
+    assert.match(initial, /Permission mode\s+Ask/);
+    assert.match(initial, /Agent\s+none/);
+    assert.match(initial, /Share Pi conversation\s+off/);
+    assert.match(afterEffort, /Reasoning effort\s+max/);
+    assert.match(afterEffort, /How hard Claude thinks/);
+    assert.match(agentPicker, /Agents reported live by Claude Code/);
+    assert.match(agentPicker, /security-reviewer/);
+    assert.match(backToList, /Reasoning effort\s+max/);
+    assert.equal(
+      tui.events.some(([type]) => type === "notify" && /effort/.test(type)),
+      false,
     );
 
-    tui.selectQueue.push((o) => o === "Switch agent...");
-    await tui.command.handler("", tui.ctx);
-    const agentMenu = tui.events.filter(([type]) => type === "select").at(-1);
-    assert.match(agentMenu[2][0], /^Default \(no agent\) \(current\)/);
-    assert.ok(agentMenu[2].some((o) => o.startsWith("security-reviewer")));
+    // Esc from settings returned to the action menu, whose title reflects the change.
+    const menus = tui.events.filter(([type]) => type === "select");
+    assert.match(menus.at(-1)[1], /\(max\)/);
 
     tui.selectQueue.push(
       (o) => o === "Run code review...",

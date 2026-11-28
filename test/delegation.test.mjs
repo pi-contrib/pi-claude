@@ -44,6 +44,39 @@ const mockSessionOptions = {
   cancelGraceMs: 1_000,
 };
 
+const KEY = { down: "\x1b[B", enter: "\r", esc: "\x1b" };
+
+/** Press keys on a custom component (strings) or run a callback with it. */
+async function runScript(component, script) {
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  if (typeof script === "function") {
+    await script(component);
+    return;
+  }
+  for (const key of script) component.handleInput(key);
+}
+
+/** Fake ctx.ui.custom: scripts drive the "Claude settings" screen. */
+function fakeCustom(theme, settingsScripts) {
+  return (factory) =>
+    new Promise((resolve) => {
+      let component;
+      component = factory(
+        { requestRender() {} },
+        theme,
+        { matches: () => false },
+        (value) => {
+          component?.dispose?.();
+          resolve(value);
+        },
+      );
+      if (component.render(100).join("\n").includes("Claude settings")) {
+        const script = settingsScripts.shift() ?? [KEY.esc];
+        void runScript(component, script);
+      }
+    });
+}
+
 const allowAll = async (request) => {
   if (request.kind === "toolPermission") {
     return { kind: "toolPermission", decision: "accept" };
@@ -608,6 +641,7 @@ test("extension keeps /claude model, effort, agent, and mode sticky while claude
 
   const selectCalls = [];
   const queued = [];
+  const settingsScripts = [];
   const theme = { fg: (_c, t) => t, bg: (_c, t) => t, bold: (t) => t };
   const ctx = {
     cwd: process.cwd(),
@@ -630,20 +664,7 @@ test("extension keeps /claude model, effort, agent, and mode sticky while claude
       async editor() {
         return undefined;
       },
-      custom(factory) {
-        return new Promise((resolve) => {
-          let component;
-          component = factory(
-            { requestRender() {} },
-            theme,
-            { matches: () => false },
-            (value) => {
-              component?.dispose?.();
-              resolve(value);
-            },
-          );
-        });
-      },
+      custom: fakeCustom(theme, settingsScripts),
     },
   };
 
@@ -667,27 +688,36 @@ test("extension keeps /claude model, effort, agent, and mode sticky while claude
       /cmdApproval=deny/,
     );
 
-    // 2. Sticky settings via the menu: model sonnet, effort max, mode accept edits, agent Explore.
-    queued.push(
-      (o) => o === "Switch model...",
-      (o) => o.includes("[sonnet]"),
-    );
+    // 2. Sticky settings via the persistent settings screen, all in one visit:
+    //    model → sonnet, effort → max, mode → Accept edits, agent → Explore.
+    queued.push((o) => o === "Settings...", null);
+    settingsScripts.push([
+      KEY.enter,
+      KEY.down,
+      KEY.down,
+      KEY.enter, // Model picker → sonnet
+      KEY.down,
+      KEY.enter,
+      KEY.enter,
+      KEY.enter,
+      KEY.enter,
+      KEY.enter, // effort → max
+      KEY.down,
+      KEY.enter, // mode → Accept edits
+      KEY.down,
+      KEY.enter,
+      KEY.down,
+      KEY.enter, // Agent picker → Explore
+      KEY.esc,
+    ]);
+    const menuCallsBefore = selectCalls.length;
     await command.handler("", ctx);
-    queued.push(
-      (o) => o === "Switch reasoning effort...",
-      (o) => o.startsWith("max"),
+    // Esc from settings returns to the action menu instead of closing.
+    assert.equal(selectCalls.length - menuCallsBefore, 2);
+    assert.match(
+      selectCalls.at(-1).title,
+      /Sonnet 5\.5 \(max\) · @Explore · Accept edits/,
     );
-    await command.handler("", ctx);
-    queued.push(
-      (o) => o === "Switch permission mode...",
-      (o) => o.startsWith("Accept edits"),
-    );
-    await command.handler("", ctx);
-    queued.push(
-      (o) => o === "Switch agent...",
-      (o) => o.startsWith("Explore"),
-    );
-    await command.handler("", ctx);
 
     await command.handler("sticky", ctx);
     assert.match(
@@ -718,7 +748,7 @@ test("extension keeps /claude model, effort, agent, and mode sticky while claude
     );
 
     // 4. Reset + tree rewind keep sticky preferences.
-    queued.push((o) => o === "Reset session");
+    queued.push((o) => o === "Reset session", null);
     await command.handler("", ctx);
     await handlers.get("session_tree")?.(
       { oldLeafId: "a", newLeafId: "b" },
@@ -737,11 +767,9 @@ test("extension keeps /claude model, effort, agent, and mode sticky while claude
     assert.match(sentMessages[3].message.details.responseText, /mode=plan/);
     assert.equal(sentMessages[3].message.details.mode, "plan");
 
-    // 6. Read-only mode via menu never prompts.
-    queued.push(
-      (o) => o === "Switch permission mode...",
-      (o) => o.startsWith("Read-only"),
-    );
+    // 6. Read-only mode via settings never prompts.
+    queued.push((o) => o === "Settings...", null);
+    settingsScripts.push([KEY.down, KEY.down, KEY.enter, KEY.enter, KEY.esc]);
     await command.handler("", ctx);
     const before = selectCalls.length;
     await command.handler("[need-cmd-approval] audit", ctx);
@@ -889,6 +917,7 @@ test("the /claude context toggle shares the Pi conversation once per warm sessio
     },
   ];
   const queued = [];
+  const settingsScripts = [];
   const ctx = {
     cwd: process.cwd(),
     mode: "tui",
@@ -901,6 +930,7 @@ test("the /claude context toggle shares the Pi conversation once per warm sessio
       notify() {},
       async select(_title, options) {
         const matcher = queued.shift();
+        if (matcher === null) return undefined;
         return matcher ? options.find(matcher) : options[0];
       },
       async input() {
@@ -909,20 +939,10 @@ test("the /claude context toggle shares the Pi conversation once per warm sessio
       async editor() {
         return undefined;
       },
-      custom(factory) {
-        return new Promise((resolve) => {
-          let component;
-          component = factory(
-            { requestRender() {} },
-            { fg: (_c, t) => t, bg: (_c, t) => t, bold: (t) => t },
-            { matches: () => false },
-            (value) => {
-              component?.dispose?.();
-              resolve(value);
-            },
-          );
-        });
-      },
+      custom: fakeCustom(
+        { fg: (_c, t) => t, bg: (_c, t) => t, bold: (t) => t },
+        settingsScripts,
+      ),
     },
   };
 
@@ -932,7 +952,15 @@ test("the /claude context toggle shares the Pi conversation once per warm sessio
     assert.doesNotMatch(sent[0].details.responseText, /pi_conversation/);
     assert.equal(sent[0].details.contextMessages, undefined);
 
-    queued.push((o) => o.startsWith("Context: Task only"));
+    queued.push((o) => o === "Settings...", null);
+    settingsScripts.push([
+      KEY.down,
+      KEY.down,
+      KEY.down,
+      KEY.down,
+      KEY.enter,
+      KEY.esc,
+    ]);
     await command.handler("", ctx);
 
     await command.handler("fix the cache key", ctx);
@@ -962,7 +990,7 @@ test("the /claude context toggle shares the Pi conversation once per warm sessio
     assert.doesNotMatch(sent[3].details.responseText, /pi_conversation/);
 
     // After a reset the fresh process gets the full window again.
-    queued.push((o) => o === "Reset session");
+    queued.push((o) => o === "Reset session", null);
     await command.handler("", ctx);
     await command.handler("after reset", ctx);
     assert.match(

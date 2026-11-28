@@ -22,6 +22,12 @@ import {
   type Component,
   Container,
   Markdown,
+  type SelectItem,
+  SelectList,
+  type SelectListTheme,
+  type SettingItem,
+  SettingsList,
+  type SettingsListTheme,
   Spacer,
   Text,
   type TUI,
@@ -804,6 +810,279 @@ class ClaudeLivePanel implements Component {
   }
 }
 
+const MENU_ACTIONS = [
+  "Delegate task...",
+  "Plan task...",
+  "Run code review...",
+  "Settings...",
+] as const;
+const RESET_ACTION = "Reset session";
+
+type SettingsSnapshot = {
+  modelId?: string;
+  effort?: string;
+  agent?: string;
+  mode: ClaudePermissionMode;
+  shareContext: boolean;
+};
+
+export type SettingsBindings = {
+  current: () => SettingsSnapshot;
+  setModel: (modelId: string) => void;
+  setEffort: (effort: string | undefined) => void;
+  setAgent: (agent: string | undefined) => void;
+  setMode: (mode: ClaudePermissionMode) => void;
+  setShareContext: (enabled: boolean) => void;
+};
+
+const DEFAULT_VALUE = "default";
+const NO_AGENT = "none";
+
+function settingsListTheme(theme: Theme): SettingsListTheme {
+  return {
+    label: (text, selected) => (selected ? theme.fg("accent", text) : text),
+    value: (text, selected) =>
+      selected ? theme.fg("accent", text) : theme.fg("muted", text),
+    description: (text) => theme.fg("dim", text),
+    cursor: theme.fg("accent", "→ "),
+    hint: (text) => theme.fg("dim", text),
+  };
+}
+
+function selectListTheme(theme: Theme): SelectListTheme {
+  return {
+    selectedPrefix: (text) => theme.fg("accent", text),
+    selectedText: (text) => theme.fg("accent", text),
+    description: (text) => theme.fg("muted", text),
+    scrollInfo: (text) => theme.fg("muted", text),
+    noMatch: (text) => theme.fg("muted", text),
+  };
+}
+
+/** Titled picker shown as a SettingsList submenu (Esc returns to the list). */
+class PickerSubmenu extends Container {
+  private readonly list: SelectList;
+
+  constructor(
+    theme: Theme,
+    title: string,
+    description: string,
+    items: SelectItem[],
+    currentValue: string,
+    onSelect: (value: string) => void,
+    onCancel: () => void,
+  ) {
+    super();
+    this.addChild(new Text(theme.bold(theme.fg("accent", title)), 0, 0));
+    this.addChild(new Spacer(1));
+    this.addChild(new Text(theme.fg("muted", description), 0, 0));
+    this.addChild(new Spacer(1));
+    this.list = new SelectList(
+      items,
+      Math.min(items.length, 10),
+      selectListTheme(theme),
+      { minPrimaryColumnWidth: 12, maxPrimaryColumnWidth: 32 },
+    );
+    const index = items.findIndex((item) => item.value === currentValue);
+    if (index >= 0) this.list.setSelectedIndex(index);
+    this.list.onSelect = (item) => onSelect(item.value);
+    this.list.onCancel = onCancel;
+    this.addChild(this.list);
+    this.addChild(new Spacer(1));
+    this.addChild(
+      new Text(theme.fg("dim", "  Enter to select · Esc to go back"), 0, 0),
+    );
+  }
+
+  handleInput(data: string): void {
+    this.list.handleInput(data);
+  }
+}
+
+function modelValueLabel(
+  session: ClaudeStreamSession,
+  modelId: string | undefined,
+): string {
+  const id = modelId ?? session.getDefaultModelId();
+  const name = session.getModelDisplayName(id) ?? id ?? DEFAULT_VALUE;
+  return id === session.getDefaultModelId() ? `Default (${name})` : name;
+}
+
+function effortValues(
+  session: ClaudeStreamSession,
+  modelId: string | undefined,
+): string[] {
+  const info = session.findModel(modelId ?? session.getDefaultModelId());
+  const levels =
+    info && info.supportedEffortLevels.length > 0
+      ? info.supportedEffortLevels
+      : [...EFFORT_LEVELS];
+  return [DEFAULT_VALUE, ...levels];
+}
+
+/**
+ * Persistent `/claude` settings screen built on Pi's SettingsList idiom:
+ * Enter/Space cycles simple values in place, Model and Agent open pickers,
+ * and nothing closes until Esc.
+ */
+export function createSettingsPanel(
+  tui: TUI,
+  theme: Theme,
+  session: ClaudeStreamSession,
+  bindings: SettingsBindings,
+  onClose: () => void,
+): Component & { capturesViewportInput?: boolean } {
+  const state = bindings.current();
+  const modeLabels = PERMISSION_MODES.map(formatPermissionMode);
+  const modeDescription = (mode: ClaudePermissionMode) =>
+    `${formatPermissionMode(mode)}: ${MODE_DESCRIPTIONS[mode]}.`;
+
+  const effortItem: SettingItem = {
+    id: "effort",
+    label: "Reasoning effort",
+    description:
+      "How hard Claude thinks per turn. Default follows your Claude Code settings.",
+    currentValue: state.effort ?? DEFAULT_VALUE,
+    values: effortValues(session, state.modelId),
+  };
+  const modeItem: SettingItem = {
+    id: "mode",
+    label: "Permission mode",
+    description: modeDescription(state.mode),
+    currentValue: formatPermissionMode(state.mode),
+    values: modeLabels,
+  };
+
+  const items: SettingItem[] = [
+    {
+      id: "model",
+      label: "Model",
+      description:
+        "Model for Claude turns. Default follows your Claude Code settings.",
+      currentValue: modelValueLabel(session, state.modelId),
+      submenu: (_value, done) => {
+        const current =
+          bindings.current().modelId ?? session.getDefaultModelId();
+        const options = session.getAvailableModels().map((model) => ({
+          value: model.value,
+          label:
+            model.value === session.getDefaultModelId()
+              ? `Default (${session.getModelDisplayName(model.value)})`
+              : (session.getModelDisplayName(model.value) ?? model.value),
+          description: model.value,
+        }));
+        return new PickerSubmenu(
+          theme,
+          "Model",
+          "Models reported live by Claude Code.",
+          options,
+          current ?? "",
+          (value) => {
+            bindings.setModel(value);
+            const next = bindings.current();
+            effortItem.values = effortValues(session, next.modelId);
+            list.updateValue("effort", next.effort ?? DEFAULT_VALUE);
+            done(modelValueLabel(session, next.modelId));
+          },
+          () => done(),
+        );
+      },
+    },
+    effortItem,
+    modeItem,
+    {
+      id: "agent",
+      label: "Agent",
+      description:
+        "Claude agent persona (Explore, Plan, or your .claude/agents). Changing it starts a fresh Claude session.",
+      currentValue: state.agent ?? NO_AGENT,
+      submenu: (_value, done) => {
+        const options: SelectItem[] = [
+          {
+            value: NO_AGENT,
+            label: "None",
+            description: "Claude's main agent",
+          },
+          ...session.getAvailableAgents().map((agent) => ({
+            value: agent.name,
+            label: agent.name,
+            description: agent.description
+              ? formatCompactLine(agent.description, 80)
+              : undefined,
+          })),
+        ];
+        return new PickerSubmenu(
+          theme,
+          "Agent",
+          "Agents reported live by Claude Code. Switching starts a fresh session.",
+          options,
+          bindings.current().agent ?? NO_AGENT,
+          (value) => {
+            bindings.setAgent(value === NO_AGENT ? undefined : value);
+            done(value);
+          },
+          () => done(),
+        );
+      },
+    },
+    {
+      id: "context",
+      label: "Share Pi conversation",
+      description:
+        "Prepend the recent Pi conversation (bounded, redacted) to /claude tasks. The claude tool can override this per call.",
+      currentValue: state.shareContext ? "on" : "off",
+      values: ["off", "on"],
+    },
+  ];
+
+  const list = new SettingsList(
+    items,
+    items.length + 2,
+    settingsListTheme(theme),
+    (id, value) => {
+      if (id === "effort") {
+        bindings.setEffort(value === DEFAULT_VALUE ? undefined : value);
+      } else if (id === "mode") {
+        const mode =
+          PERMISSION_MODES[modeLabels.indexOf(value)] ??
+          bindings.current().mode;
+        bindings.setMode(mode);
+        modeItem.description = modeDescription(mode);
+      } else if (id === "context") {
+        bindings.setShareContext(value === "on");
+      }
+    },
+    onClose,
+  );
+
+  const container = new Container();
+  container.addChild(
+    new Text(theme.bold(theme.fg("accent", "Claude settings")), 0, 0),
+  );
+  container.addChild(
+    new Text(
+      theme.fg(
+        "dim",
+        "Sticky for this Pi session · defaults for the claude tool",
+      ),
+      0,
+      0,
+    ),
+  );
+  container.addChild(new Spacer(1));
+  container.addChild(list);
+
+  return {
+    capturesViewportInput: list.capturesViewportInput,
+    render: (width) => container.render(width),
+    invalidate: () => container.invalidate(),
+    handleInput: (data) => {
+      list.handleInput(data);
+      tui.requestRender();
+    },
+  };
+}
+
 /** Owns the lazy warm `claude` process for one Pi session. */
 export class ClaudeSessionManager {
   private readonly options: ClaudeStreamSessionOptions;
@@ -1341,6 +1620,8 @@ export function createClaudeExtension(
     let preferredEffort: string | undefined;
     let preferredAgent: string | undefined;
     let shareContext = false;
+    /** Most recent connected session, kept for model labels after resets. */
+    let lastKnownSession: ClaudeStreamSession | undefined;
     /** Newest Pi message timestamp already shared with each warm session. */
     const sharedThrough = new WeakMap<ClaudeStreamSession, number>();
 
@@ -2107,235 +2388,123 @@ export function createClaudeExtension(
     ): Promise<ClaudeStreamSession> => {
       const session = await manager.getOrCreate(ctx.cwd, preferredAgent);
       await session.ensureConnected(undefined, ctx.signal);
+      lastKnownSession = session;
       return session;
     };
 
-    const showModelPicker = async (
+    const showSettings = async (
       ctx: ExtensionCommandContext,
     ): Promise<void> => {
       const session = await connectedSession(ctx);
-      const models = session.getAvailableModels();
-      if (models.length === 0) {
-        ctx.ui.notify(
-          "Claude Code did not report any selectable models.",
-          "warning",
-        );
-        return;
-      }
-      const currentId = preferredModelId ?? session.getDefaultModelId();
-      const entries = models.map((model) => {
-        const currentTag = model.value === currentId ? " (current)" : "";
-        const name = session.getModelDisplayName(model.value) ?? model.value;
-        const label =
-          model.value === "default"
-            ? `Default — ${name}${currentTag}`
-            : `${name} [${model.value}]${currentTag}`;
-        return { label, model };
-      });
-      const selected = await ctx.ui.select(
-        "Select Claude model",
-        entries.map((entry) => entry.label),
-      );
-      if (!selected) return;
-      const match = entries.find((entry) => entry.label === selected);
-      if (!match) return;
-      preferredModelId =
-        match.model.value === session.getDefaultModelId()
-          ? undefined
-          : match.model.value;
-      const levels = match.model.supportedEffortLevels;
-      if (
-        preferredEffort &&
-        levels.length > 0 &&
-        !levels.includes(preferredEffort)
-      ) {
-        preferredEffort = undefined;
-      }
-      const badge = formatModelBadge(
-        session.getModelDisplayName(match.model.value),
-        preferredEffort,
-      );
-      ctx.ui.notify(
-        `Claude model set to ${badge ?? match.model.value}.`,
-        "info",
-      );
-    };
-
-    const showEffortPicker = async (
-      ctx: ExtensionCommandContext,
-    ): Promise<void> => {
-      const session = await connectedSession(ctx);
-      const activeModelId = preferredModelId ?? session.getDefaultModelId();
-      const modelInfo = session.findModel(activeModelId);
-      if (modelInfo && !modelInfo.supportsEffort) {
-        ctx.ui.notify(
-          "The active Claude model does not support reasoning effort.",
-          "warning",
-        );
-        return;
-      }
-      const levels =
-        modelInfo && modelInfo.supportedEffortLevels.length > 0
-          ? modelInfo.supportedEffortLevels
-          : [...EFFORT_LEVELS];
-      const defaultLabel = `Default (Claude settings)${preferredEffort ? "" : " (current)"}`;
-      const entries = [
-        { label: defaultLabel, effort: undefined as string | undefined },
-        ...levels.map((level) => ({
-          label: `${level}${level === preferredEffort ? " (current)" : ""}`,
-          effort: level as string | undefined,
-        })),
-      ];
-      const selected = await ctx.ui.select(
-        `Select Claude reasoning effort (${session.getModelDisplayName(activeModelId) ?? "default"})`,
-        entries.map((entry) => entry.label),
-      );
-      if (!selected) return;
-      const match = entries.find((entry) => entry.label === selected);
-      if (!match) return;
-      preferredEffort = match.effort;
-      ctx.ui.notify(
-        `Claude reasoning effort set to ${match.effort ?? "default"}.`,
-        "info",
+      await ctx.ui.custom<void>((tui, theme, _keybindings, done) =>
+        createSettingsPanel(
+          tui,
+          theme,
+          session,
+          {
+            current: () => ({
+              modelId: preferredModelId,
+              effort: preferredEffort,
+              agent: preferredAgent,
+              mode: permissionMode,
+              shareContext,
+            }),
+            setModel: (modelId) => {
+              preferredModelId =
+                modelId === session.getDefaultModelId() ? undefined : modelId;
+              const levels = session.findModel(modelId)?.supportedEffortLevels;
+              if (
+                preferredEffort &&
+                levels?.length &&
+                !levels.includes(preferredEffort)
+              ) {
+                preferredEffort = undefined;
+              }
+            },
+            setEffort: (effort) => {
+              preferredEffort = effort;
+            },
+            setMode: (mode) => {
+              permissionMode = mode;
+            },
+            setShareContext: (enabled) => {
+              shareContext = enabled;
+            },
+            setAgent: (agent) => {
+              if (agent === preferredAgent) return;
+              preferredAgent = agent;
+              // Agents are fixed at spawn time: the next turn starts fresh.
+              void manager.reset();
+            },
+          },
+          () => done(undefined),
+        ),
       );
     };
 
-    const showAgentPicker = async (
-      ctx: ExtensionCommandContext,
-    ): Promise<void> => {
-      const session = await connectedSession(ctx);
-      const agents = session.getAvailableAgents();
-      const entries = [
-        {
-          label: `Default (no agent)${preferredAgent ? "" : " (current)"}`,
-          agent: undefined as string | undefined,
-        },
-        ...agents.map((agent) => {
-          const currentTag = agent.name === preferredAgent ? " (current)" : "";
-          const desc = agent.description
-            ? ` — ${formatCompactLine(agent.description, 80)}`
-            : "";
-          return {
-            label: `${agent.name}${currentTag}${desc}`,
-            agent: agent.name as string | undefined,
-          };
-        }),
-      ];
-      const selected = await ctx.ui.select(
-        "Select Claude agent (switching starts a fresh Claude session)",
-        entries.map((entry) => entry.label),
-      );
-      if (!selected) return;
-      const match = entries.find((entry) => entry.label === selected);
-      if (!match || match.agent === preferredAgent) return;
-      preferredAgent = match.agent;
-      await manager.reset();
-      ctx.ui.notify(
-        match.agent
-          ? `Claude agent set to @${match.agent} (fresh session).`
-          : "Claude agent cleared (fresh session).",
-        "info",
-      );
-    };
-
-    const showModePicker = async (
-      ctx: ExtensionCommandContext,
-    ): Promise<void> => {
-      const entries = PERMISSION_MODES.map((mode) => ({
-        label: `${formatPermissionMode(mode)}${mode === permissionMode ? " (current)" : ""} — ${MODE_DESCRIPTIONS[mode]}`,
-        mode,
-      }));
-      const selected = await ctx.ui.select(
-        "Select Claude permission mode",
-        entries.map((entry) => entry.label),
-      );
-      if (!selected) return;
-      const match = entries.find((entry) => entry.label === selected);
-      if (!match) return;
-      permissionMode = match.mode;
-      ctx.ui.notify(
-        `Claude permission mode set to ${formatPermissionMode(match.mode)}.`,
-        "info",
-      );
-    };
-
-    const showCommandMenu = async (
-      ctx: ExtensionCommandContext,
-    ): Promise<void> => {
+    const describeStatus = (): string => {
       const active = manager.getActiveSession();
-      const activeModelId = preferredModelId ?? active?.getDefaultModelId();
-      const activeModelName = active
-        ? active.getModelDisplayName(activeModelId)
+      // Model metadata survives a reset, so labels stay friendly ("Sonnet 5.5").
+      const known = active ?? lastKnownSession;
+      const activeModelId = preferredModelId ?? known?.getDefaultModelId();
+      const activeModelName = known
+        ? known.getModelDisplayName(activeModelId)
         : activeModelId;
-      const statusParts = [
+      return [
         "Claude",
         formatModelBadge(activeModelName, preferredEffort),
         formatAgentBadge(preferredAgent),
-        active ? "active session" : "idle",
         formatPermissionMode(permissionMode),
         shareContext ? "+Pi context" : undefined,
-      ].filter(Boolean);
+        active ? "active session" : "idle",
+      ]
+        .filter(Boolean)
+        .join(" · ");
+    };
 
-      const contextLabel = shareContext
-        ? "Context: Include Pi conversation (switch to Task only)"
-        : "Context: Task only (switch to Include Pi conversation)";
-      const options = [
-        "Delegate task...",
-        "Plan task...",
-        "Run code review...",
-        "Switch model...",
-        "Switch reasoning effort...",
-        "Switch agent...",
-        "Switch permission mode...",
-        contextLabel,
-        ...(active ? ["Reset session"] : []),
-      ];
-      const choice = await ctx.ui.select(statusParts.join(" · "), options);
-      if (!choice) return;
+    /**
+     * Bare `/claude`: an action menu. "Settings..." opens a persistent settings
+     * screen and returns here on Esc, so you can configure and then act without
+     * re-running the command.
+     */
+    const showCommandMenu = async (
+      ctx: ExtensionCommandContext,
+    ): Promise<void> => {
+      for (;;) {
+        const options = [
+          ...MENU_ACTIONS,
+          ...(manager.getActiveSession() ? [RESET_ACTION] : []),
+        ];
+        const choice = await ctx.ui.select(describeStatus(), options);
+        if (!choice) return;
 
-      switch (choice) {
-        case "Reset session":
-          await manager.reset();
-          ctx.ui.notify("Claude session reset.", "info");
-          return;
-        case "Run code review...":
-          await showReviewPicker(ctx);
-          return;
-        case "Switch model...":
-          await showModelPicker(ctx);
-          return;
-        case "Switch reasoning effort...":
-          await showEffortPicker(ctx);
-          return;
-        case "Switch agent...":
-          await showAgentPicker(ctx);
-          return;
-        case contextLabel:
-          shareContext = !shareContext;
-          ctx.ui.notify(
-            shareContext
-              ? "Claude will receive the recent Pi conversation as background."
-              : "Claude will receive only the task text.",
-            "info",
-          );
-          return;
-        case "Switch permission mode...":
-          await showModePicker(ctx);
-          return;
-        case "Plan task...": {
-          const drafted = await ctx.ui.editor("Plan task with Claude:");
-          const task = drafted?.trim();
-          if (!task) return;
-          await runSlashDelegation(task, "plan", ctx);
-          return;
-        }
-        default: {
-          const drafted = await ctx.ui.editor(
-            `Delegate task to Claude (${formatPermissionMode(permissionMode)}):`,
-          );
-          const task = drafted?.trim();
-          if (!task) return;
-          await runSlashDelegation(task, permissionMode, ctx);
+        switch (choice) {
+          case "Settings...":
+            await showSettings(ctx);
+            continue;
+          case RESET_ACTION:
+            await manager.reset();
+            ctx.ui.notify("Claude session reset.", "info");
+            continue;
+          case "Run code review...":
+            await showReviewPicker(ctx);
+            return;
+          case "Plan task...": {
+            const drafted = await ctx.ui.editor("Plan task with Claude:");
+            const task = drafted?.trim();
+            if (!task) continue;
+            await runSlashDelegation(task, "plan", ctx);
+            return;
+          }
+          default: {
+            const drafted = await ctx.ui.editor(
+              `Delegate task to Claude (${formatPermissionMode(permissionMode)}):`,
+            );
+            const task = drafted?.trim();
+            if (!task) continue;
+            await runSlashDelegation(task, permissionMode, ctx);
+            return;
+          }
         }
       }
     };
