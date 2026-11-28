@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.0](https://github.com/pi-contrib/pi-claude/compare/v0.1.0...v0.2.0) (2026-11-28)
+
+
+### Features
+
+* add Claude Code stream-json delegation extension ([fa6f992](https://github.com/pi-contrib/pi-claude/commit/fa6f992927441ecbd2d611c268ab417ae8e7d2a3))
+
 ## [0.1.0]
 
 - Add `/claude` slash command and sequential `claude` delegation tool backed by Claude Code's bidirectional stream-json stdio control protocol (`claude -p --input-format stream-json --output-format stream-json --permission-prompt-tool stdio`).
