@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.0](https://github.com/pi-contrib/pi-claude/compare/v0.6.0...v0.7.0) (2026-12-03)
+
+
+### Features
+
+* mirror Claude plans into .agents/plans/ ([#8](https://github.com/pi-contrib/pi-claude/issues/8)) ([f199d92](https://github.com/pi-contrib/pi-claude/commit/f199d927443f599ecba2c3c6f77e05c4269f51f4))
+
 ## [0.6.0](https://github.com/pi-contrib/pi-claude/compare/v0.5.0...v0.6.0) (2026-12-03)
 
 
