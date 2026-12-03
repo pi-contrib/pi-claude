@@ -27,7 +27,7 @@ claude --version
 claude auth login
 ```
 
-The extension never installs `claude`, asks for an API key, reads CLI credential files, passes `--dangerously-skip-permissions`, or exposes `bypassPermissions`. "Allow for session" rules are always sent with `destination: "session"`, and effort and read-only deny rules are applied as in-memory flag settings, so Pi never writes to `~/.claude/settings.json` or `.claude/settings.local.json`. (Claude itself still records plan files under `~/.claude/plans` in plan mode.)
+The extension never installs `claude`, asks for an API key, reads CLI credential files, passes `--dangerously-skip-permissions`, or exposes `bypassPermissions`. "Allow for session" rules are always sent with `destination: "session"`, and effort and read-only deny rules are applied as in-memory flag settings, so Pi never writes to `~/.claude/settings.json` or `.claude/settings.local.json`. (Claude itself still records plan files under `~/.claude/plans` in plan mode, and Pi mirrors them into `.agents/plans/` — auto-excluded in `.git/info/exclude` — so other agents can read them.)
 
 ## Installation
 
