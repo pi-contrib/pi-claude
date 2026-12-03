@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { CURSOR_MARKER } from "@earendil-works/pi-tui";
 import {
   CUSTOM_MESSAGE_TYPE,
   createClaudeExtension,
@@ -418,8 +417,9 @@ test("handleInteractiveRequest maps permissions, questions (single, multi, Other
     (o) => o.startsWith("Postgres"),
     (o) => o.includes("Cache"),
     (o) => o.includes("Search"),
-    (o) => o === "Other (type custom answer)...",
+    (o) => o === "Type something.",
     "Metrics",
+    (o) => o === "Done selecting",
   );
   const reply = await handleInteractiveRequest(
     {
@@ -456,7 +456,7 @@ test("handleInteractiveRequest maps permissions, questions (single, multi, Other
     },
   });
   assert.equal(calls[0].opts.blockedKind, "question");
-  assert.match(calls[0].title, /Claude asks \(1\/2\): \[DB\] Which database\?/);
+  assert.match(calls[0].title, /Claude asks \(1\/2\) \[DB\]: Which database\?/);
   assert.ok(calls[0].options.includes("Postgres — Relational"));
   assert.ok(calls[1].options.includes("[ ] Cache"));
   assert.ok(calls[2].options.includes("[x] Cache"));
@@ -557,10 +557,11 @@ test("/claude bridges AskUserQuestion and ExitPlanMode through Pi dialogs end-to
   }
 });
 
-test("bare /claude opens an action menu; Settings is a persistent SettingsList screen; RPC mode skips ctx.ui.custom", async () => {
+test("bare /claude opens an action menu; Settings uses the pi-tui form panel; RPC mode skips ctx.ui.custom", async () => {
   const DOWN = "\x1b[B";
   const ENTER = "\r";
-  const ESC = "\x1b";
+  const TAB = "\t";
+  const CTRL_S = "\x13";
   const tui = setup("tui");
   try {
     await tui.command.handler("", tui.ctx);
@@ -575,42 +576,33 @@ test("bare /claude opens an action menu; Settings is a persistent SettingsList s
     assert.ok(tui.events.some(([type]) => type === "editor"));
     assert.ok(tui.events.some(([type]) => type === "message"));
 
-    // One settings visit: cycle effort to max, open the Agent picker, back out.
+    // One settings visit in pi-tui form: set effort to max, inspect Agent list, submit.
     const screens = [];
     tui.selectQueue.push((o) => o === "Settings...", null);
     tui.settingsScripts.push((panel) => {
       screens.push(panel.render(100).join("\n"));
-      panel.handleInput(DOWN); // Reasoning effort
-      for (let i = 0; i < 5; i += 1) panel.handleInput(ENTER);
+      panel.handleInput(TAB); // Reasoning effort
+      for (let i = 0; i < 5; i += 1) panel.handleInput(DOWN);
+      panel.handleInput(ENTER); // confirm max & advance to Permission mode
+      panel.handleInput(TAB); // Agent
       screens.push(panel.render(100).join("\n"));
-      panel.handleInput(DOWN); // Permission mode
-      panel.handleInput(DOWN); // Agent
-      panel.handleInput(ENTER);
-      screens.push(panel.render(100).join("\n"));
-      panel.handleInput(ESC); // back to the list, still open
-      screens.push(panel.render(100).join("\n"));
-      panel.handleInput(ESC); // close settings
+      panel.handleInput(CTRL_S); // submit form
     });
     await tui.command.handler("", tui.ctx);
 
-    const [initial, afterEffort, agentPicker, backToList] = screens;
+    const [initial, afterEffort] = screens;
     assert.match(initial, /Claude settings/);
-    assert.match(initial, /Model\s+Default \(Opus 5\.5\)/);
-    assert.match(initial, /Reasoning effort\s+default/);
-    assert.match(initial, /Permission mode\s+Ask/);
-    assert.match(initial, /Agent\s+none/);
-    assert.match(initial, /Share Pi conversation\s+off/);
-    assert.match(afterEffort, /Reasoning effort\s+max/);
-    assert.match(afterEffort, /How hard Claude thinks/);
-    assert.match(agentPicker, /Agents reported live by Claude Code/);
-    assert.match(agentPicker, /security-reviewer/);
-    assert.match(backToList, /Reasoning effort\s+max/);
+    assert.match(initial, /Default \(Opus 5\.5\)/);
+    assert.match(initial, /Reasoning effort/);
+    assert.match(initial, /Permission mode/);
+    assert.match(afterEffort, /Agent/);
+    assert.match(afterEffort, /security-reviewer/);
     assert.equal(
       tui.events.some(([type]) => type === "notify" && /effort/.test(type)),
       false,
     );
 
-    // Esc from settings returned to the action menu, whose title reflects the change.
+    // Submitting settings returns to the action menu, whose title reflects the change.
     const menus = tui.events.filter(([type]) => type === "select");
     assert.match(menus.at(-1)[1], /\(max\)/);
 

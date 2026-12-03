@@ -2,6 +2,34 @@ import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import { realpathSync } from "node:fs";
 import { relative } from "node:path";
 import { createInterface, type Interface } from "node:readline";
+import {
+  AgentError,
+  type DelegationPhase,
+  formatReviewTargetLabel,
+  killChildGroup,
+  type PlanStep,
+  type PlanStepStatus,
+  parseUnifiedDiffSummary,
+  type ReviewTarget,
+  redactSecrets,
+  sanitizeExcerpt,
+  type TokenUsageSummary,
+  type TurnDiffSummary,
+  waitForExit,
+} from "@pi-contrib/pi-agent";
+
+export {
+  type DelegationPhase,
+  formatReviewTargetLabel,
+  type PlanStep,
+  type PlanStepStatus,
+  parseUnifiedDiffSummary,
+  type ReviewTarget,
+  redactSecrets,
+  sanitizeExcerpt,
+  type TokenUsageSummary,
+  type TurnDiffSummary,
+};
 
 const DEFAULT_STARTUP_TIMEOUT_MS = 15_000;
 const DEFAULT_TURN_TIMEOUT_MS = 5 * 60_000;
@@ -61,23 +89,6 @@ const READ_ONLY_DENY_RULES: readonly string[] = [
 
 /** Flag-setting deny rules for isolated reviews (Bash stays, filtered to git). */
 const REVIEW_DENY_RULES: readonly string[] = ["WebFetch"];
-
-/** Redact obvious credential shapes while preserving line structure. */
-export function redactSecrets(text: string): string {
-  return text
-    .replace(/sk-ant-[A-Za-z0-9_-]{10,}/g, "sk-ant-<redacted>")
-    .replace(/sk-(?!ant-<redacted>)[A-Za-z0-9_-]{10,}/g, "sk-<redacted>")
-    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, "Bearer <redacted>")
-    .replace(/oauth[^\s]*token[^\s]*/gi, "<redacted>");
-}
-
-/** Redact obvious credential shapes before showing any upstream text. */
-export function sanitizeExcerpt(message: string, maxLength = 120): string {
-  const oneLine = redactSecrets(message).replace(/\s+/g, " ").trim();
-  return oneLine.length > maxLength
-    ? `${oneLine.slice(0, Math.max(0, maxLength - 3))}...`
-    : oneLine;
-}
 
 function isAuthMessage(message: string): boolean {
   return /not logged in|please run \/login|authentication required|unauthenticated|unauthorized|invalid api key|oauth token (?:has )?expired|login required/i.test(
@@ -184,33 +195,6 @@ export function formatModelLabel(model: ClaudeModelInfo): string {
   return model.displayName || model.value;
 }
 
-export type ReviewTarget =
-  | { type: "uncommittedChanges" }
-  | { type: "baseBranch"; branch: string }
-  | { type: "commit"; sha: string; title?: string | null }
-  | { type: "custom"; instructions: string };
-
-export type PlanStepStatus = "pending" | "inProgress" | "completed";
-
-export type PlanStep = {
-  step: string;
-  status: PlanStepStatus;
-};
-
-export type TurnDiffSummary = {
-  diff: string;
-  files: string[];
-  added: number;
-  removed: number;
-};
-
-export type TokenUsageSummary = {
-  totalTokens: number;
-  inputTokens: number;
-  cachedInputTokens: number;
-  outputTokens: number;
-};
-
 export type AskUserQuestionItem = {
   question: string;
   header?: string;
@@ -264,16 +248,6 @@ export type InteractiveHandler = (
   request: InteractiveRequest,
   signal: AbortSignal,
 ) => Promise<InteractiveResponse>;
-
-export type DelegationPhase =
-  | "starting"
-  | "thinking"
-  | "message"
-  | "tool"
-  | "permission"
-  | "question"
-  | "cancelling"
-  | "finished";
 
 export type DelegationActivity = {
   phase: DelegationPhase;
@@ -356,21 +330,6 @@ export function formatTurnStatus(status: string): string {
   }
 }
 
-export function formatReviewTargetLabel(target: ReviewTarget): string {
-  switch (target.type) {
-    case "uncommittedChanges":
-      return "Code review: uncommitted changes";
-    case "baseBranch":
-      return `Code review: vs ${target.branch}`;
-    case "commit":
-      return target.title
-        ? `Code review: ${target.sha.slice(0, 8)} (${sanitizeExcerpt(target.title, 60)})`
-        : `Code review: commit ${target.sha.slice(0, 8)}`;
-    case "custom":
-      return `Code review: ${sanitizeExcerpt(target.instructions, 80)}`;
-  }
-}
-
 const REVIEW_GUIDELINES = [
   "You are performing a strictly read-only code review. Do not modify files, stage changes, commit, or run anything other than read-only git inspection commands (git status, git diff, git log, git show, git merge-base, git ls-files, git rev-parse, git blame) and the Read/Glob/Grep tools.",
   "Report findings ordered by severity using P0 (critical) to P3 (nit), each with a file:line reference, a concise explanation of the defect, and a suggested fix.",
@@ -436,40 +395,6 @@ export function isReadOnlyGitCommand(command: string): boolean {
         token,
       ),
     );
-}
-
-export function parseUnifiedDiffSummary(
-  rawDiff: string,
-): TurnDiffSummary | undefined {
-  const trimmed = rawDiff.trim();
-  if (!trimmed) return undefined;
-  const bounded =
-    rawDiff.length > MAX_DIFF_CHARS
-      ? `${rawDiff.slice(0, MAX_DIFF_CHARS)}\n[diff truncated]`
-      : rawDiff;
-  const fileSet = new Set<string>();
-  let added = 0;
-  let removed = 0;
-
-  for (const line of bounded.split("\n")) {
-    if (line.startsWith("diff --git ")) {
-      const match = /^diff --git a\/(.+?) b\/(.+)$/.exec(line);
-      if (match?.[2]) fileSet.add(match[2]);
-      continue;
-    }
-    if (line.startsWith("+++ ")) {
-      const candidate = line.slice(4).trim();
-      if (candidate && candidate !== "/dev/null") {
-        fileSet.add(candidate.replace(/^b\//, ""));
-      }
-      continue;
-    }
-    if (line.startsWith("--- ")) continue;
-    if (line.startsWith("+")) added += 1;
-    else if (line.startsWith("-")) removed += 1;
-  }
-
-  return { diff: bounded, files: [...fileSet], added, removed };
 }
 
 type StructuredHunk = {
@@ -721,13 +646,10 @@ function toPlanStatus(value: unknown): PlanStepStatus {
   return "pending";
 }
 
-export class ClaudeStreamError extends Error {
-  readonly cancelled: boolean;
-
+export class ClaudeStreamError extends AgentError {
   constructor(message: string, options?: { cancelled?: boolean }) {
-    super(message);
+    super(message, options);
     this.name = "ClaudeStreamError";
-    this.cancelled = options?.cancelled ?? false;
   }
 }
 
@@ -1290,12 +1212,12 @@ export class ClaudeStreamSession {
     } catch {
       // ignore
     }
-    this.killChild(child, "SIGTERM");
-    await this.waitForExit(exitPromise, TERM_GRACE_MS);
+    killChildGroup(child, "SIGTERM");
+    await waitForExit(exitPromise, TERM_GRACE_MS);
 
     if (child.exitCode === null) {
-      this.killChild(child, "SIGKILL");
-      await this.waitForExit(exitPromise, KILL_GRACE_MS);
+      killChildGroup(child, "SIGKILL");
+      await waitForExit(exitPromise, KILL_GRACE_MS);
     }
   }
 
@@ -2137,38 +2059,6 @@ export class ClaudeStreamSession {
       this.clearTurnWaiter();
       waiter.reject(error);
     }
-  }
-
-  private killChild(
-    child: ChildProcessWithoutNullStreams,
-    signal: NodeJS.Signals,
-  ): void {
-    if (process.platform === "win32") {
-      child.kill();
-      return;
-    }
-    try {
-      if (child.pid === undefined) throw new Error("missing child pid");
-      process.kill(-child.pid, signal);
-    } catch {
-      child.kill(signal);
-    }
-  }
-
-  private async waitForExit(
-    exitPromise: Promise<void> | undefined,
-    timeoutMs: number,
-  ): Promise<void> {
-    if (!exitPromise) return;
-    let timer: NodeJS.Timeout | undefined;
-    await Promise.race([
-      exitPromise,
-      new Promise<void>((resolve) => {
-        timer = setTimeout(resolve, timeoutMs);
-        timer.unref();
-      }),
-    ]);
-    if (timer !== undefined) clearTimeout(timer);
   }
 }
 
