@@ -12,15 +12,14 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   buildContextContent,
-  buildPiContextPreamble,
-  CUSTOM_MESSAGE_TYPE,
-  createClaudeExtension,
+  buildContextPreamble,
   formatBoundedDiffMarkdown,
   formatCostUsd,
   formatDiffBadge,
   formatTokenCount,
   truncateForLlm,
-} from "../src/index.ts";
+} from "@pi-contrib/pi-agent";
+import { CUSTOM_MESSAGE_TYPE, createClaudeExtension } from "../src/index.ts";
 import {
   buildFileDiff,
   buildReviewPrompt,
@@ -44,7 +43,13 @@ const mockSessionOptions = {
   cancelGraceMs: 1_000,
 };
 
-const KEY = { down: "\x1b[B", enter: "\r", esc: "\x1b" };
+const KEY = {
+  down: "\x1b[B",
+  enter: "\r",
+  esc: "\x1b",
+  tab: "\t",
+  ctrlS: "\x13",
+};
 
 /** Press keys on a custom component (strings) or run a callback with it. */
 async function runScript(component, script) {
@@ -213,17 +218,19 @@ test("truncateForLlm and buildContextContent cap large responses safely", () => 
   assert.ok(Buffer.byteLength(truncated, "utf8") < 60_000);
   assert.match(truncated, /Output truncated/);
 
-  const ctx = buildContextContent(
-    "Review repo",
-    {
+  const ctx = buildContextContent({
+    tagName: "claude_delegation",
+    agentName: "Claude",
+    task: "Review repo",
+    result: {
       text: "Looks good",
       model: "Opus 5.5",
       effort: "max",
       agent: "Explore",
+      mode: "readOnly",
       status: "completed",
     },
-    "readOnly",
-  );
+  });
   assert.match(
     ctx,
     /<claude_delegation model="Opus 5\.5" effort="max" agent="Explore" mode="readOnly" status="completed">/,
@@ -599,18 +606,23 @@ test("formatters handle diff, tokens, cost, and plan metadata in LLM context", (
   assert.equal(formatCostUsd(0), undefined);
   assert.match(formatBoundedDiffMarkdown("1\n2\n3\n4", 2), /2 more diff lines/);
 
-  const ctx = buildContextContent(
-    "Plan auth",
-    {
+  const ctx = buildContextContent({
+    tagName: "claude_delegation",
+    agentName: "Claude",
+    task: "Plan auth",
+    result: {
       text: "# Plan",
       model: "Opus 5.5",
       status: "completed",
+      mode: "plan",
       diff,
       steeredNotes: ["Focus on src/a.ts"],
       planReturned: true,
     },
-    "plan",
-  );
+    metaLines: [
+      "Claude produced the plan below in plan mode; it has not been implemented.",
+    ],
+  });
   assert.match(ctx, /mode="plan"/);
   assert.match(ctx, /has not been implemented/);
   assert.match(ctx, /Steering notes: Focus on src\/a\.ts/);
@@ -688,27 +700,24 @@ test("extension keeps /claude model, effort, agent, and mode sticky while claude
       /cmdApproval=deny/,
     );
 
-    // 2. Sticky settings via the persistent settings screen, all in one visit:
+    // 2. Sticky settings via the pi-tui Settings form, all in one visit:
     //    model → sonnet, effort → max, mode → Accept edits, agent → Explore.
     queued.push((o) => o === "Settings...", null);
     settingsScripts.push([
-      KEY.enter,
       KEY.down,
       KEY.down,
-      KEY.enter, // Model picker → sonnet
+      KEY.enter, // Model → sonnet, advance to Reasoning effort
       KEY.down,
-      KEY.enter,
-      KEY.enter,
-      KEY.enter,
-      KEY.enter,
-      KEY.enter, // effort → max
       KEY.down,
-      KEY.enter, // mode → Accept edits
       KEY.down,
-      KEY.enter,
       KEY.down,
-      KEY.enter, // Agent picker → Explore
-      KEY.esc,
+      KEY.down,
+      KEY.enter, // effort → max, advance to Permission mode
+      KEY.down,
+      KEY.enter, // mode → Accept edits, advance to Agent
+      KEY.down,
+      KEY.enter, // Agent → Explore
+      KEY.ctrlS,
     ]);
     const menuCallsBefore = selectCalls.length;
     await command.handler("", ctx);
@@ -769,7 +778,14 @@ test("extension keeps /claude model, effort, agent, and mode sticky while claude
 
     // 6. Read-only mode via settings never prompts.
     queued.push((o) => o === "Settings...", null);
-    settingsScripts.push([KEY.down, KEY.down, KEY.enter, KEY.enter, KEY.esc]);
+    settingsScripts.push([
+      KEY.tab,
+      KEY.tab,
+      KEY.down,
+      KEY.down,
+      KEY.enter,
+      KEY.ctrlS,
+    ]);
     await command.handler("", ctx);
     const before = selectCalls.length;
     await command.handler("[need-cmd-approval] audit", ctx);
@@ -837,7 +853,10 @@ test("buildPiContextPreamble renders a bounded, redacted transcript and skips ea
     },
   ];
 
-  const full = buildPiContextPreamble(messages);
+  const full = buildContextPreamble(messages, {
+    excludeToolName: "claude",
+    excludeCustomType: CUSTOM_MESSAGE_TYPE,
+  });
   assert.ok(full);
   assert.match(
     full.text,
@@ -864,19 +883,31 @@ test("buildPiContextPreamble renders a bounded, redacted transcript and skips ea
   assert.equal(full.latestTimestamp, 8);
 
   // Only messages newer than what the warm session already saw.
-  const delta = buildPiContextPreamble(messages, { sinceTimestamp: 7 });
+  const delta = buildContextPreamble(messages, {
+    sinceTimestamp: 7,
+    excludeToolName: "claude",
+    excludeCustomType: CUSTOM_MESSAGE_TYPE,
+  });
   assert.equal(delta?.messageCount, 1);
   assert.match(
     delta?.text ?? "",
     /continues the Pi context shared with you earlier/,
   );
   assert.equal(
-    buildPiContextPreamble(messages, { sinceTimestamp: 8 }),
+    buildContextPreamble(messages, {
+      sinceTimestamp: 8,
+      excludeToolName: "claude",
+      excludeCustomType: CUSTOM_MESSAGE_TYPE,
+    }),
     undefined,
   );
 
   // Newest messages win when the budget is tight.
-  const tight = buildPiContextPreamble(messages, { maxChars: 60 });
+  const tight = buildContextPreamble(messages, {
+    maxChars: 60,
+    excludeToolName: "claude",
+    excludeCustomType: CUSTOM_MESSAGE_TYPE,
+  });
   assert.equal(tight?.messageCount, 1);
   assert.match(tight?.text ?? "", /\[5 earlier messages omitted\]/);
   assert.match(tight?.text ?? "", /Token expiry is wrong/);
@@ -953,14 +984,7 @@ test("the /claude context toggle shares the Pi conversation once per warm sessio
     assert.equal(sent[0].details.contextMessages, undefined);
 
     queued.push((o) => o === "Settings...", null);
-    settingsScripts.push([
-      KEY.down,
-      KEY.down,
-      KEY.down,
-      KEY.down,
-      KEY.enter,
-      KEY.esc,
-    ]);
+    settingsScripts.push([KEY.tab, KEY.tab, KEY.tab, KEY.tab, "y", KEY.ctrlS]);
     await command.handler("", ctx);
 
     await command.handler("fix the cache key", ctx);
