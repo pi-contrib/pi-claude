@@ -39,7 +39,9 @@ function setup(mode = "tui", options = mockSessionOptions) {
   const keybindings = {
     matches: (data, id) =>
       (data === "\x1b" && id === "tui.select.cancel") ||
-      (data === "\x0f" && id === "app.tools.expand"),
+      (data === "\x0f" && id === "app.tools.expand") ||
+      (data === "\x1b[B" && id === "tui.select.down") ||
+      (data === "\r" && id === "tui.select.confirm"),
   };
   const fakeTui = {
     requestRender() {
@@ -111,7 +113,11 @@ function setup(mode = "tui", options = mockSessionOptions) {
           };
           component = factory(fakeTui, theme, keybindings, done);
           events.push(["custom:component", component]);
-          if (component.render(100).join("\n").includes("Claude settings")) {
+          const rendered = component.render(100).join("\n");
+          if (
+            rendered.includes("Claude settings") ||
+            rendered.includes("Claude commands")
+          ) {
             const script = settingsScripts.shift() ?? ["\x1b"];
             setTimeout(() => {
               if (typeof script === "function") script(component);
@@ -568,8 +574,7 @@ test("bare /claude opens an action menu; Settings uses the pi-tui form panel; RP
     const menu = tui.events.find(([type]) => type === "select");
     assert.deepEqual(menu[2], [
       "Delegate task...",
-      "Plan task...",
-      "Run code review...",
+      "Commands...",
       "Settings...",
     ]);
     assert.match(menu[1], /^Claude · Ask · idle$/);
@@ -607,9 +612,10 @@ test("bare /claude opens an action menu; Settings uses the pi-tui form panel; RP
     assert.match(menus.at(-1)[1], /\(max\)/);
 
     tui.selectQueue.push(
-      (o) => o === "Run code review...",
+      (o) => o === "Commands...",
       (o) => o === "Custom review instructions...",
     );
+    tui.settingsScripts.push([ENTER]); // select first command: /review
     await tui.command.handler("", tui.ctx);
     const sent = tui.events.filter(([type]) => type === "message");
     const review = sent.at(-1)[1].details;

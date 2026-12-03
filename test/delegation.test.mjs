@@ -63,19 +63,24 @@ async function runScript(component, script) {
 
 /** Fake ctx.ui.custom: scripts drive the "Claude settings" screen. */
 function fakeCustom(theme, settingsScripts) {
+  const kb = {
+    matches: (data, id) =>
+      (data === KEY.esc && id === "tui.select.cancel") ||
+      (data === KEY.down && id === "tui.select.down") ||
+      (data === KEY.enter && id === "tui.select.confirm"),
+  };
   return (factory) =>
     new Promise((resolve) => {
       let component;
-      component = factory(
-        { requestRender() {} },
-        theme,
-        { matches: () => false },
-        (value) => {
-          component?.dispose?.();
-          resolve(value);
-        },
-      );
-      if (component.render(100).join("\n").includes("Claude settings")) {
+      component = factory({ requestRender() {} }, theme, kb, (value) => {
+        component?.dispose?.();
+        resolve(value);
+      });
+      const rendered = component.render(100).join("\n");
+      if (
+        rendered.includes("Claude settings") ||
+        rendered.includes("Claude commands")
+      ) {
         const script = settingsScripts.shift() ?? [KEY.esc];
         void runScript(component, script);
       }
@@ -769,9 +774,10 @@ test("extension keeps /claude model, effort, agent, and mode sticky while claude
       /^Turn 1 \(model=sonnet effort=max mode=acceptEdits deny=none agent=Explore\)/,
     );
 
-    // 5. Plan task... runs in plan mode and returns the plan to Pi.
+    // 5. Commands... -> /plan runs in plan mode and returns the plan to Pi.
     ctx.ui.editor = async () => "Design caching";
-    queued.push((o) => o === "Plan task...");
+    queued.push((o) => o === "Commands...");
+    settingsScripts.push([KEY.down, KEY.enter]); // index 0 = /review, index 1 = /plan
     await command.handler("", ctx);
     assert.match(sentMessages[3].message.details.responseText, /mode=plan/);
     assert.equal(sentMessages[3].message.details.mode, "plan");
@@ -1032,6 +1038,107 @@ test("the /claude context toggle shares the Pi conversation once per warm sessio
     );
     assert.doesNotMatch(quiet.content[0].text, /pi_conversation/);
     assert.equal(quiet.details.contextMessages, undefined);
+  } finally {
+    await handlers.get("session_shutdown")?.(
+      { type: "session_shutdown", reason: "quit" },
+      ctx,
+    );
+  }
+});
+
+test("pi-claude exposes initialize.commands, filters extraDenylist, supersedes /plan with built-in, and skips context on /compact", async () => {
+  const handlers = new Map();
+  const sent = [];
+  let command;
+  createClaudeExtension(mockSessionOptions)({
+    on(event, handler) {
+      handlers.set(event, handler);
+      return () => {};
+    },
+    registerMessageRenderer() {},
+    registerTool() {},
+    registerCommand(_name, options) {
+      command = options;
+    },
+    sendMessage(message) {
+      sent.push(message);
+    },
+  });
+
+  // Cold completions immediately expose built-ins (/review, /plan) without spawning Claude
+  assert.deepEqual(
+    command.getArgumentCompletions("/")?.map((c) => c.value),
+    ["/review", "/plan "],
+  );
+
+  const piMessages = [
+    { role: "user", content: "Prior Pi context message.", timestamp: 50 },
+  ];
+  const queued = [];
+  const settingsScripts = [];
+  const theme = { fg: (_c, t) => t, bg: (_c, t) => t, bold: (t) => t };
+  const ctx = {
+    cwd: process.cwd(),
+    mode: "rpc",
+    hasUI: true,
+    signal: undefined,
+    sessionManager: {
+      buildSessionProjection: () => ({ messages: [...piMessages] }),
+    },
+    ui: {
+      theme,
+      notify() {},
+      async select(_title, options) {
+        const matcher = queued.shift();
+        if (matcher === null) return undefined;
+        return matcher ? options.find(matcher) : options[0];
+      },
+      async input() {
+        return undefined;
+      },
+      async editor() {
+        return undefined;
+      },
+      custom: fakeCustom(theme, settingsScripts),
+    },
+  };
+
+  try {
+    // Enable Share Pi conversation via TUI settings
+    queued.push((o) => o === "Settings...", null);
+    settingsScripts.push([KEY.tab, KEY.tab, KEY.tab, KEY.tab, "y", KEY.ctrlS]);
+    await command.handler("", { ...ctx, mode: "tui" });
+
+    // Warm completions include discovered commands minus login (default denylist) and theme (Claude extraDenylist),
+    // with built-in /plan winning over discovered /plan
+    const warm = command.getArgumentCompletions("/");
+    assert.deepEqual(
+      warm?.map((c) => [c.value, c.description]),
+      [
+        ["/review", "Run a code review"],
+        ["/plan ", "Explore and produce a plan without editing files"],
+        ["/compact ", "Compact conversation history"],
+        ["/review-security ", "Run security audit skill"],
+        ["/init ", "Initialize CLAUDE.md"],
+      ],
+    );
+
+    // Inline /claude /compact skips <pi_conversation> and preserves watermark
+    await command.handler("/compact focus on auth", ctx);
+    assert.doesNotMatch(sent[0].details.responseText, /<pi_conversation>/);
+    assert.match(sent[0].details.responseText, /: \/compact focus on auth$/);
+
+    // Next slash command (/claude /review-security ...) keeps /review-security at index 0 and attaches unshared context after it!
+    await command.handler("/review-security src/auth.ts", ctx);
+    assert.match(
+      sent[1].details.responseText,
+      /: \/review-security src\/auth\.ts\n\n<pi_conversation>[\s\S]*Prior Pi context message\./,
+    );
+
+    // Inline /claude /plan uses native mode: "plan" one-shot without mutating sticky Ask mode
+    await command.handler("/plan Add rate limiting", ctx);
+    assert.equal(sent[2].details.mode, "plan");
+    assert.match(sent[2].details.responseText, /mode=plan/);
   } finally {
     await handlers.get("session_shutdown")?.(
       { type: "session_shutdown", reason: "quit" },

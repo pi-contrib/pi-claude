@@ -619,7 +619,34 @@ function handleControlRequest(requestId, request) {
         models,
         agents,
         current_permission_mode: state.permissionMode,
-        commands: [],
+        commands: [
+          {
+            name: "compact",
+            description: "Compact conversation history",
+            argumentHint: "[instructions]",
+          },
+          {
+            name: "plan",
+            description: "Discovered plan command (superseded by built-in)",
+          },
+          {
+            name: "review-security",
+            description: "Run security audit skill",
+            argumentHint: "<scope>",
+          },
+          {
+            name: "init",
+            description: "Initialize CLAUDE.md",
+          },
+          {
+            name: "login",
+            description: "Sign in to Claude",
+          },
+          {
+            name: "theme",
+            description: "Switch terminal theme",
+          },
+        ],
         pid: process.pid,
       });
       return;

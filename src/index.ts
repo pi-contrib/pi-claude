@@ -1,4 +1,5 @@
 import {
+  type AgentCommandInput,
   type BaseToolParams,
   collectAgentQuestions,
   combineSignals,
@@ -61,6 +62,24 @@ const MODE_DESCRIPTIONS: Record<ClaudePermissionMode, string> = {
   plan: "explore and plan only; return or approve the plan",
   readOnly: "deny every mutating tool, no prompts",
 };
+
+const CLAUDE_EXTRA_DENYLIST: readonly string[] = [
+  "theme",
+  "vim",
+  "terminal-setup",
+  "statusline",
+  "permissions",
+  "cost",
+];
+
+function inferClaudeCommandInput(
+  argumentHint: string | undefined,
+): AgentCommandInput {
+  const trimmed = argumentHint?.trim();
+  if (!trimmed) return "optional";
+  if (trimmed.startsWith("[") && trimmed.endsWith("]")) return "optional";
+  return "required";
+}
 
 type ClaudeState = {
   permissionMode: ClaudePermissionMode;
@@ -367,18 +386,30 @@ export function createClaudeExtension(
     },
     delegatePromptTitle: (state) =>
       `Delegate task to Claude (${formatPermissionMode(state.permissionMode)}):`,
-    extraMenuActions: [
-      {
-        label: "Plan task...",
-        async run({ ctx, runSlashTask }) {
-          const drafted = await ctx.ui.editor("Plan task with Claude:");
-          const task = drafted?.trim();
-          if (!task) return "continue";
-          await runSlashTask(task, { slashOverride: "plan" });
-          return "done";
-        },
+    commands: {
+      extraDenylist: CLAUDE_EXTRA_DENYLIST,
+      getBuiltinCommands() {
+        return [
+          {
+            name: "plan",
+            description: "Explore and produce a plan without editing files",
+            argumentHint: "<task>",
+            input: "required",
+            async run(api, args) {
+              await api.runSlashTask(args, { slashOverride: "plan" });
+            },
+          },
+        ];
       },
-    ],
+      getDiscoveredCommands(session) {
+        return session.getAvailableCommands().map((cmd) => ({
+          name: cmd.name,
+          description: cmd.description,
+          argumentHint: cmd.argumentHint,
+          input: inferClaudeCommandInput(cmd.argumentHint),
+        }));
+      },
+    },
     describeStatus({ activeSession, lastKnownSession, state }) {
       const known = activeSession ?? lastKnownSession;
       const activeModelId =

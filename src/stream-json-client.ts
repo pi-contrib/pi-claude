@@ -188,6 +188,12 @@ export type ClaudeAgentInfo = {
   model?: string;
 };
 
+export type ClaudeCommandInfo = {
+  name: string;
+  description?: string;
+  argumentHint?: string;
+};
+
 /** Human label for a model: "Opus 5.5" from "Opus 5.5 · Best for…", else displayName. */
 export function formatModelLabel(model: ClaudeModelInfo): string {
   const fromDescription = model.description?.split(" · ")[0]?.trim();
@@ -727,6 +733,7 @@ export class ClaudeStreamSession {
   private sessionId: string | undefined;
   private availableModels: ClaudeModelInfo[] = [];
   private availableAgents: ClaudeAgentInfo[] = [];
+  private availableCommands: ClaudeCommandInfo[] = [];
   private defaultModelId: string | undefined;
   private resolvedModelId: string | undefined;
 
@@ -815,6 +822,10 @@ export class ClaudeStreamSession {
 
   getAvailableAgents(): ClaudeAgentInfo[] {
     return [...this.availableAgents];
+  }
+
+  getAvailableCommands(): ClaudeCommandInfo[] {
+    return [...this.availableCommands];
   }
 
   findModel(modelId: string | undefined): ClaudeModelInfo | undefined {
@@ -1258,6 +1269,26 @@ export class ClaudeStreamSession {
       });
     }
     this.availableAgents = agents;
+
+    const commands: ClaudeCommandInfo[] = [];
+    for (const entry of Array.isArray(response.commands)
+      ? response.commands
+      : []) {
+      const cmd = asObject(entry);
+      const rawName = asString(cmd.name)?.trim().replace(/^\/+/, "");
+      if (!rawName) continue;
+      const desc = asString(cmd.description)?.trim();
+      const hint = (
+        asString(cmd.argumentHint) ?? asString(cmd.argument_hint)
+      )?.trim();
+      commands.push({
+        name: rawName,
+        description: desc ? sanitizeExcerpt(desc, 160) : undefined,
+        argumentHint: hint ? sanitizeExcerpt(hint, 80) : undefined,
+      });
+    }
+    this.availableCommands = commands;
+
     const currentMode = asString(response.current_permission_mode);
     if (currentMode) this.appliedPermissionMode = currentMode;
   }
