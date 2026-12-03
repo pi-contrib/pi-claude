@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import {
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   realpathSync,
   rmSync,
   symlinkSync,
@@ -1144,5 +1145,71 @@ test("pi-claude exposes initialize.commands, filters extraDenylist, supersedes /
       { type: "session_shutdown", reason: "quit" },
       ctx,
     );
+  }
+});
+
+test("pi-claude mirrors ExitPlanMode plan into .agents/plans/ and surfaces Plan file", async () => {
+  const tempRepo = mkdtempSync(join(tmpdir(), "pi-claude-plan-"));
+  let tool;
+  const handlers = new Map();
+  const ext = createClaudeExtension(mockSessionOptions);
+  ext({
+    on(event, fn) {
+      handlers.set(event, fn);
+    },
+    registerMessageRenderer() {},
+    registerTool(def) {
+      tool = def;
+    },
+    registerCommand() {},
+    sendMessage() {},
+  });
+
+  const ctx = {
+    cwd: tempRepo,
+    hasUI: true,
+    mode: "rpc",
+    signal: undefined,
+    sessionManager: { buildSessionProjection: () => ({ messages: [] }) },
+    ui: {
+      notify() {},
+      async select() {
+        return "Finish & return plan to Pi";
+      },
+      async input() {
+        return undefined;
+      },
+      async editor() {
+        return undefined;
+      },
+    },
+  };
+
+  try {
+    const res = await tool.execute(
+      "t-plan",
+      { task: "[exit-plan] Plan auth refactor", mode: "plan" },
+      undefined,
+      undefined,
+      ctx,
+    );
+    assert.equal(res.details.planReturned, true);
+    assert.equal(res.details.planFiles?.length, 1);
+    const rel = res.details.planFiles[0];
+    assert.match(
+      rel,
+      /^\.agents\/plans\/\d{4}-\d{2}-\d{2}-\d{4}-claude-.*\.md$/,
+    );
+    assert.equal(
+      readFileSync(join(tempRepo, rel), "utf8"),
+      "# Plan\n\n1. Add README\n2. Add tests",
+    );
+    assert.match(res.content[0].text, new RegExp(`Plan file: ${rel}`));
+  } finally {
+    await handlers.get("session_shutdown")?.(
+      { type: "session_shutdown", reason: "quit" },
+      ctx,
+    );
+    rmSync(tempRepo, { recursive: true, force: true });
   }
 });

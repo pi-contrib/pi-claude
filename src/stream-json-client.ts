@@ -7,6 +7,7 @@ import {
   type DelegationPhase,
   formatReviewTargetLabel,
   killChildGroup,
+  type PlanArtifactInput,
   type PlanStep,
   type PlanStepStatus,
   parseUnifiedDiffSummary,
@@ -286,6 +287,7 @@ export type DelegationResult = {
   steeredNotes: string[];
   reviewTarget?: ReviewTarget;
   planReturned?: boolean;
+  planArtifacts?: PlanArtifactInput[];
   durationMs: number;
 };
 
@@ -769,6 +771,7 @@ export class ClaudeStreamSession {
   private thinkingStartedAt: number | undefined;
   private thinkingText = "";
   private returnedPlan: string | undefined;
+  private readonly planFilePaths = new Set<string>();
   private readonly tools = new Map<string, TrackedTool>();
   private readonly finishedTools = new Set<string>();
   private readonly interactiveControllers = new Map<string, AbortController>();
@@ -1095,6 +1098,7 @@ export class ClaudeStreamSession {
         steeredNotes: [...this.steeredNotes],
         reviewTarget: config.reviewTarget,
         planReturned: this.returnedPlan !== undefined,
+        planArtifacts: this.buildPlanArtifacts(),
         durationMs,
       };
     } catch (error) {
@@ -1136,6 +1140,7 @@ export class ClaudeStreamSession {
     this.thinkingStartedAt = undefined;
     this.thinkingText = "";
     this.returnedPlan = undefined;
+    this.planFilePaths.clear();
     this.tools.clear();
     this.finishedTools.clear();
     this.interactiveControllers.clear();
@@ -1946,14 +1951,17 @@ export class ClaudeStreamSession {
   }
 
   private recordFileDiff(tool: TrackedTool, toolUseResult: unknown): void {
-    const diff = buildFileDiff(tool.name, tool.input, toolUseResult, this.cwd);
-    if (!diff) return;
     const filePath =
       asString(asObject(toolUseResult).filePath) ??
       asString(tool.input.file_path) ??
       asString(tool.input.notebook_path) ??
       "file";
-    if (isClaudePlanFile(filePath)) return;
+    if (isClaudePlanFile(filePath)) {
+      this.planFilePaths.add(filePath);
+      return;
+    }
+    const diff = buildFileDiff(tool.name, tool.input, toolUseResult, this.cwd);
+    if (!diff) return;
     const existing = this.fileDiffs.get(filePath) ?? [];
     if (existing.length > 0) {
       // Keep only hunks for repeat edits of the same file.
@@ -1967,6 +1975,21 @@ export class ClaudeStreamSession {
       existing.push(diff);
     }
     this.fileDiffs.set(filePath, existing);
+  }
+
+  private buildPlanArtifacts(): PlanArtifactInput[] | undefined {
+    if (this.planFilePaths.size > 0) {
+      const paths = [...this.planFilePaths];
+      return paths.map((sourcePath) => ({
+        kind: "file" as const,
+        sourcePath,
+        fallbackContent: paths.length === 1 ? this.returnedPlan : undefined,
+      }));
+    }
+    if (this.returnedPlan?.trim()) {
+      return [{ kind: "inline", content: this.returnedPlan }];
+    }
+    return undefined;
   }
 
   private buildTurnDiff(): TurnDiffSummary | undefined {
