@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.0](https://github.com/pi-contrib/pi-claude/compare/v0.4.0...v0.5.0) (2026-12-03)
+
+
+### Features
+
+* migrate to @pi-contrib/pi-agent and pi-tui 0.2.1 ([#5](https://github.com/pi-contrib/pi-claude/issues/5)) ([8daaa35](https://github.com/pi-contrib/pi-claude/commit/8daaa35c0be6f9a93839b44a0bd2858e393eac45))
+
 ## [0.4.0](https://github.com/pi-contrib/pi-claude/compare/v0.3.0...v0.4.0) (2026-11-28)
 
 
