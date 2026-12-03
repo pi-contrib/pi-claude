@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.0](https://github.com/pi-contrib/pi-claude/compare/v0.5.0...v0.6.0) (2026-12-03)
+
+
+### Features
+
+* expose Claude Code commands in /claude Commands..., completions, and inline dispatch ([b676aa6](https://github.com/pi-contrib/pi-claude/commit/b676aa63b60786e4aaad3df0f887d78cc682bbba))
+
 ## [0.5.0](https://github.com/pi-contrib/pi-claude/compare/v0.4.0...v0.5.0) (2026-12-03)
 
 
