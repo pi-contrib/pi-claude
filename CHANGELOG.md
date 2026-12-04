@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.8.0](https://github.com/pi-contrib/pi-claude/compare/v0.7.0...v0.8.0) (2026-12-04)
+
+
+### Features
+
+* adopt persistent agent settings ([44cadd5](https://github.com/pi-contrib/pi-claude/commit/44cadd504302b9224d838166a03c8f6b8b1f2091))
+
 ## [0.7.0](https://github.com/pi-contrib/pi-claude/compare/v0.6.0...v0.7.0) (2026-12-03)
 
 
