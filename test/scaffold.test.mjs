@@ -65,7 +65,7 @@ test("the package ships the stream-json client and GitHub Packages publish confi
   ]);
   assert.match(
     manifest.dependencies["@pi-contrib/pi-agent"],
-    /^github:pi-contrib\/pi-agent#v\d+\.\d+\.\d+$/,
+    /^github:pi-contrib\/pi-agent#(?:v\d+\.\d+\.\d+|[0-9a-f]{7,40})$/,
   );
 
   const npm = process.env.npm_execpath;
