@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import {
   CUSTOM_MESSAGE_TYPE,
@@ -16,6 +20,7 @@ const mockCliPath = fileURLToPath(
 );
 const mockSessionOptions = {
   command: process.execPath,
+  settingsPath: false,
   args: [mockCliPath],
   startupTimeoutMs: 5_000,
   turnTimeoutMs: 5_000,
@@ -101,7 +106,7 @@ function setup(mode = "tui", options = mockSessionOptions) {
       },
       custom(factory) {
         events.push(["custom:open"]);
-        return new Promise((resolve) => {
+        return new Promise((resolve, reject) => {
           let component;
           let resolved = false;
           const done = (value) => {
@@ -119,10 +124,12 @@ function setup(mode = "tui", options = mockSessionOptions) {
             rendered.includes("Claude commands")
           ) {
             const script = settingsScripts.shift() ?? ["\x1b"];
-            setTimeout(() => {
-              if (typeof script === "function") script(component);
-              else for (const key of script) component.handleInput(key);
-            }, 0);
+            Promise.resolve()
+              .then(async () => {
+                if (typeof script === "function") await script(component);
+                else for (const key of script) component.handleInput(key);
+              })
+              .catch(reject);
           }
         });
       },
@@ -563,59 +570,71 @@ test("/claude bridges AskUserQuestion and ExitPlanMode through Pi dialogs end-to
   }
 });
 
-test("bare /claude opens an action menu; Settings uses the pi-tui form panel; RPC mode skips ctx.ui.custom", async () => {
-  const DOWN = "\x1b[B";
-  const ENTER = "\r";
-  const TAB = "\t";
-  const CTRL_S = "\x13";
-  const tui = setup("tui");
-  try {
-    await tui.command.handler("", tui.ctx);
-    const menu = tui.events.find(([type]) => type === "select");
-    assert.deepEqual(menu[2], [
-      "Delegate task...",
-      "Commands...",
-      "Settings...",
-    ]);
-    assert.match(menu[1], /^Claude · Ask · idle$/);
-    assert.ok(tui.events.some(([type]) => type === "editor"));
-    assert.ok(tui.events.some(([type]) => type === "message"));
-
-    // One settings visit in pi-tui form: set effort to max, inspect Agent list, submit.
-    const screens = [];
+test("Claude settings apply immediately, discover lazily, and persist only global preferences", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-claude-settings-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const settingsPath = join(dir, "claude.json");
+  const options = { ...mockSessionOptions, settingsPath };
+  const tui = setup("tui", options);
+  const connect = t.mock.method(
+    ClaudeStreamSession.prototype,
+    "ensureConnected",
+  );
+  const up = "\x1b[A",
+    down = "\x1b[B",
+    enter = "\r",
+    esc = "\x1b";
+  const open = async (script) => {
     tui.selectQueue.push((o) => o === "Settings...", null);
-    tui.settingsScripts.push((panel) => {
-      screens.push(panel.render(100).join("\n"));
-      panel.handleInput(TAB); // Reasoning effort
-      for (let i = 0; i < 5; i += 1) panel.handleInput(DOWN);
-      panel.handleInput(ENTER); // confirm max & advance to Permission mode
-      panel.handleInput(TAB); // Agent
-      screens.push(panel.render(100).join("\n"));
-      panel.handleInput(CTRL_S); // submit form
-    });
+    tui.settingsScripts.push(script);
     await tui.command.handler("", tui.ctx);
-
-    const [initial, afterEffort] = screens;
-    assert.match(initial, /Claude settings/);
-    assert.match(initial, /Default \(Opus 5\.5\)/);
-    assert.match(initial, /Reasoning effort/);
-    assert.match(initial, /Permission mode/);
-    assert.match(afterEffort, /Agent/);
-    assert.match(afterEffort, /security-reviewer/);
-    assert.equal(
-      tui.events.some(([type]) => type === "notify" && /effort/.test(type)),
-      false,
+    return tui.events.filter(([type]) => type === "select").at(-1)[1];
+  };
+  try {
+    assert.match(
+      await open([up, " ", down, down, enter, up, enter, esc]),
+      /\(max\) · Ask · \+Pi context · idle$/,
     );
-
-    // Submitting settings returns to the action menu, whose title reflects the change.
-    const menus = tui.events.filter(([type]) => type === "select");
-    assert.match(menus.at(-1)[1], /\(max\)/);
+    assert.equal(connect.mock.callCount(), 0);
+    assert.match(
+      await open(async (panel) => {
+        const screen = () => panel.render(100).join("\n");
+        const press = (...keys) => {
+          for (const key of keys) panel.handleInput(key);
+        };
+        press(up, up, enter); // Agent, from a cold session
+        assert.match(screen(), /Connecting to Claude/);
+        for (let i = 0; i < 200 && !screen().includes("security-reviewer"); i++)
+          await delay(10);
+        assert.match(screen(), /security-reviewer/);
+        press(..."explore", enter);
+        for (let i = 0; i < 200 && !/Agent\s+Explore/.test(screen()); i++)
+          await delay(10);
+        assert.match(screen(), /Agent\s+Explore/);
+        press(down, down, enter, ..."sonnet", enter, esc);
+      }),
+      /Sonnet 5\.5 \(max\) · @Explore · Ask · \+Pi context · idle$/,
+    );
+    assert.equal(connect.mock.callCount(), 1);
+    assert.deepEqual(JSON.parse(readFileSync(settingsPath, "utf8")), {
+      model: "sonnet",
+      effort: "max",
+      permissionMode: "ask",
+      shareContext: true,
+    });
+    await tui.lifecycle.get("session_start")({ reason: "new" });
+    tui.selectQueue.push(null);
+    await tui.command.handler("", tui.ctx);
+    assert.match(
+      tui.events.filter(([type]) => type === "select").at(-1)[1],
+      /Sonnet 5\.5 \(max\) · Ask · \+Pi context · idle$/,
+    );
 
     tui.selectQueue.push(
       (o) => o === "Commands...",
       (o) => o === "Custom review instructions...",
     );
-    tui.settingsScripts.push([ENTER]); // select first command: /review
+    tui.settingsScripts.push([enter]); // select first command: /review
     await tui.command.handler("", tui.ctx);
     const sent = tui.events.filter(([type]) => type === "message");
     const review = sent.at(-1)[1].details;
@@ -626,9 +645,31 @@ test("bare /claude opens an action menu; Settings uses the pi-tui form panel; RP
     await shutdown(tui);
   }
 
-  const rpc = setup("rpc");
+  const rpc = setup("rpc", options);
   try {
+    const connectsBefore = connect.mock.callCount();
+    rpc.selectQueue.push(
+      (o) => o === "Settings...",
+      (o) => o === "Model: sonnet",
+      null, // leave the model unchanged
+      null,
+      null,
+    );
+    await rpc.command.handler("", rpc.ctx);
+    assert.equal(connect.mock.callCount(), connectsBefore + 1);
+    assert.ok(
+      rpc.events.some(
+        ([type, title, choices]) =>
+          type === "select" &&
+          title.endsWith("› Model") &&
+          choices.some((o) => o.startsWith("✓ Sonnet 5.5")),
+      ),
+    );
     await rpc.command.handler("RPC task", rpc.ctx);
+    assert.match(
+      rpc.events.find(([type]) => type === "message")[1].details.responseText,
+      /model=sonnet effort=max .*agent=none/,
+    );
     assert.equal(
       rpc.events.some(([type]) => type === "custom:open"),
       false,
@@ -637,6 +678,43 @@ test("bare /claude opens an action menu; Settings uses the pi-tui form panel; RP
   } finally {
     await shutdown(rpc);
   }
+});
+
+test("Claude falls back from a stale saved model in review and delegation and warns once", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-claude-settings-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const settingsPath = join(dir, "claude.json");
+  writeFileSync(settingsPath, JSON.stringify({ model: "gone" }));
+  const s = setup("rpc", { ...mockSessionOptions, settingsPath });
+  t.after(() => shutdown(s));
+  const review = await s.tool.execute(
+    "review",
+    { review: { target: "uncommittedChanges" } },
+    undefined,
+    undefined,
+    s.ctx,
+  );
+  assert.match(review.content[0].text, /model=default/);
+  const turn = await s.tool.execute(
+    "turn",
+    { task: "test fallback" },
+    undefined,
+    undefined,
+    s.ctx,
+  );
+  assert.match(turn.content[0].text, /model=default/);
+  assert.deepEqual(
+    s.events.filter(
+      ([type, , level]) => type === "notify" && level === "warning",
+    ),
+    [
+      [
+        "notify",
+        'Saved Claude model "gone" is unavailable; using default.',
+        "warning",
+      ],
+    ],
+  );
 });
 
 test("claude tool runs a review target and the live panel supports Ctrl+O and Enter steering", async () => {

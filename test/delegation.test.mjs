@@ -38,6 +38,7 @@ const mockCliPath = fileURLToPath(
 );
 const mockSessionOptions = {
   command: process.execPath,
+  settingsPath: false,
   args: [mockCliPath],
   startupTimeoutMs: 5_000,
   turnTimeoutMs: 5_000,
@@ -706,25 +707,34 @@ test("extension keeps /claude model, effort, agent, and mode sticky while claude
       /cmdApproval=deny/,
     );
 
-    // 2. Sticky settings via the pi-tui Settings form, all in one visit:
-    //    model → sonnet, effort → max, mode → Accept edits, agent → Explore.
+    // 2. Set model, effort, mode, and agent in one visit.
     queued.push((o) => o === "Settings...", null);
-    settingsScripts.push([
-      KEY.down,
-      KEY.down,
-      KEY.enter, // Model → sonnet, advance to Reasoning effort
-      KEY.down,
-      KEY.down,
-      KEY.down,
-      KEY.down,
-      KEY.down,
-      KEY.enter, // effort → max, advance to Permission mode
-      KEY.down,
-      KEY.enter, // mode → Accept edits, advance to Agent
-      KEY.down,
-      KEY.enter, // Agent → Explore
-      KEY.ctrlS,
-    ]);
+    settingsScripts.push(async (panel) => {
+      for (const key of [
+        KEY.enter,
+        ..."sonnet",
+        KEY.enter,
+        KEY.down,
+        KEY.enter,
+        "\x1b[A",
+        KEY.enter, // effort → max
+        KEY.down,
+        " ", // mode → Accept edits
+        KEY.down,
+        KEY.enter,
+        KEY.down,
+        KEY.enter, // Agent → Explore
+      ])
+        panel.handleInput(key);
+      for (
+        let i = 0;
+        i < 200 && !/Agent\s+Explore/.test(panel.render(100).join("\n"));
+        i++
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      panel.handleInput(KEY.esc);
+    });
     const menuCallsBefore = selectCalls.length;
     await command.handler("", ctx);
     // Esc from settings returns to the action menu instead of closing.
@@ -785,14 +795,7 @@ test("extension keeps /claude model, effort, agent, and mode sticky while claude
 
     // 6. Read-only mode via settings never prompts.
     queued.push((o) => o === "Settings...", null);
-    settingsScripts.push([
-      KEY.tab,
-      KEY.tab,
-      KEY.down,
-      KEY.down,
-      KEY.enter,
-      KEY.ctrlS,
-    ]);
+    settingsScripts.push([KEY.down, KEY.down, " ", " ", KEY.esc]);
     await command.handler("", ctx);
     const before = selectCalls.length;
     await command.handler("[need-cmd-approval] audit", ctx);
@@ -991,7 +994,7 @@ test("the /claude context toggle shares the Pi conversation once per warm sessio
     assert.equal(sent[0].details.contextMessages, undefined);
 
     queued.push((o) => o === "Settings...", null);
-    settingsScripts.push([KEY.tab, KEY.tab, KEY.tab, KEY.tab, "y", KEY.ctrlS]);
+    settingsScripts.push(["\x1b[A", " ", KEY.esc]);
     await command.handler("", ctx);
 
     await command.handler("fix the cache key", ctx);
@@ -1107,8 +1110,13 @@ test("pi-claude exposes initialize.commands, filters extraDenylist, supersedes /
   try {
     // Enable Share Pi conversation via TUI settings
     queued.push((o) => o === "Settings...", null);
-    settingsScripts.push([KEY.tab, KEY.tab, KEY.tab, KEY.tab, "y", KEY.ctrlS]);
+    settingsScripts.push(["\x1b[A", " ", KEY.esc]);
     await command.handler("", { ...ctx, mode: "tui" });
+
+    // Inline /claude /compact connects without sharing context or advancing the watermark.
+    await command.handler("/compact focus on auth", ctx);
+    assert.doesNotMatch(sent[0].details.responseText, /<pi_conversation>/);
+    assert.match(sent[0].details.responseText, /: \/compact focus on auth$/);
 
     // Warm completions include discovered commands minus login (default denylist) and theme (Claude extraDenylist),
     // with built-in /plan winning over discovered /plan
@@ -1123,11 +1131,6 @@ test("pi-claude exposes initialize.commands, filters extraDenylist, supersedes /
         ["/init ", "Initialize CLAUDE.md"],
       ],
     );
-
-    // Inline /claude /compact skips <pi_conversation> and preserves watermark
-    await command.handler("/compact focus on auth", ctx);
-    assert.doesNotMatch(sent[0].details.responseText, /<pi_conversation>/);
-    assert.match(sent[0].details.responseText, /: \/compact focus on auth$/);
 
     // Next slash command (/claude /review-security ...) keeps /review-security at index 0 and attaches unshared context after it!
     await command.handler("/review-security src/auth.ts", ctx);
