@@ -1,5 +1,6 @@
 import {
   type AgentCommandInput,
+  type AgentSettingOption,
   type BaseToolParams,
   collectAgentQuestions,
   combineSignals,
@@ -10,8 +11,7 @@ import {
   formatModelBadge,
   type HeaderBadge,
   promptPermissionSelect,
-  question,
-  type SelectOption,
+  type RunTurnRequest,
 } from "@pi-contrib/pi-agent";
 import { Type } from "typebox";
 import {
@@ -33,7 +33,7 @@ import {
 export const CUSTOM_MESSAGE_TYPE = "claude-delegation";
 
 const DEFAULT_VALUE = "default";
-const NO_AGENT = "none";
+const NO_AGENT = "";
 const PLAN_PREVIEW_LINES = 24;
 
 const PERMISSION_CHOICES: ReadonlyArray<{
@@ -55,13 +55,6 @@ const PLAN_CHOICES: ReadonlyArray<{
   { label: "Revise plan...", action: "revise" },
   { label: "Cancel turn", action: "cancel" },
 ];
-
-const MODE_DESCRIPTIONS: Record<ClaudePermissionMode, string> = {
-  ask: "prompt in Pi before tools that need approval",
-  acceptEdits: "auto-accept file edits, prompt for everything else",
-  plan: "explore and plan only; return or approve the plan",
-  readOnly: "deny every mutating tool, no prompts",
-};
 
 const CLAUDE_EXTRA_DENYLIST: readonly string[] = [
   "theme",
@@ -86,6 +79,7 @@ type ClaudeState = {
   preferredModelId?: string;
   preferredEffort?: string;
   preferredAgent?: string;
+  warnedUnavailableModel?: string;
   shareContext: boolean;
 };
 
@@ -205,11 +199,12 @@ function resolveEffectiveEffort(
   return undefined;
 }
 
-function buildEffortOptions(session: ClaudeStreamSession): SelectOption[] {
-  const levels = new Set<string>();
-  for (const model of session.getAvailableModels()) {
-    for (const level of model.supportedEffortLevels) levels.add(level);
-  }
+function buildEffortOptions(
+  session: ClaudeStreamSession | undefined,
+  modelId: string | undefined,
+): AgentSettingOption[] {
+  const selected = session?.findModel(modelId ?? session.getDefaultModelId());
+  const levels = new Set(selected?.supportedEffortLevels);
   const ordered =
     levels.size > 0
       ? [
@@ -227,9 +222,77 @@ function buildEffortOptions(session: ClaudeStreamSession): SelectOption[] {
   ];
 }
 
-export function createClaudeExtension(
-  sessionOptions: ClaudeStreamSessionOptions = {},
-) {
+function defaultModelLabel(session: ClaudeStreamSession | undefined): string {
+  const name = session?.getModelDisplayName(session.getDefaultModelId());
+  return name ? `Default (${name})` : "Default";
+}
+
+function buildModelOptions(session: ClaudeStreamSession): AgentSettingOption[] {
+  return [
+    {
+      value: DEFAULT_VALUE,
+      label: defaultModelLabel(session),
+      description: "Follow Claude Code's default model",
+    },
+    ...session
+      .getAvailableModels()
+      .filter((model) => model.value !== DEFAULT_VALUE)
+      .map((model) => ({
+        value: model.value,
+        label: session.getModelDisplayName(model.value) ?? model.value,
+        description: model.value,
+      })),
+  ];
+}
+
+function buildAgentOptions(session: ClaudeStreamSession): AgentSettingOption[] {
+  return [
+    { value: NO_AGENT, label: "None", description: "Claude's main agent" },
+    ...session.getAvailableAgents().map((agent) => ({
+      value: agent.name,
+      label: agent.name,
+      description: agent.description
+        ? formatCompactLine(agent.description, 80)
+        : undefined,
+    })),
+  ];
+}
+
+async function resolveModel({
+  session,
+  state,
+  params,
+  ctx,
+  signal,
+  onActivity,
+}: Pick<
+  RunTurnRequest<ClaudeStreamSession, ClaudeState, ClaudeToolParams>,
+  "session" | "state" | "params" | "ctx" | "signal" | "onActivity"
+>): Promise<string | undefined> {
+  if (params?.model !== undefined) return params.model;
+  const saved = state.preferredModelId;
+  if (!saved) return undefined;
+  await session.ensureConnected(onActivity, signal);
+  if (session.getAvailableModels().length === 0 || session.findModel(saved))
+    return saved;
+  if (state.warnedUnavailableModel !== saved) {
+    ctx.ui.notify(
+      `Saved Claude model "${saved}" is unavailable; using default.`,
+      "warning",
+    );
+    state.warnedUnavailableModel = saved;
+  }
+  return undefined;
+}
+
+export type ClaudeExtensionOptions = ClaudeStreamSessionOptions & {
+  settingsPath?: string | false;
+};
+
+export function createClaudeExtension({
+  settingsPath,
+  ...sessionOptions
+}: ClaudeExtensionOptions = {}) {
   const extraParameters = {
     effort: Type.Optional(
       Type.String({
@@ -448,7 +511,14 @@ export function createClaudeExtension(
             ? slashOverride
             : state.permissionMode;
       const mode = effectiveMode(requestedMode, ctx.hasUI);
-      const effectiveModel = params?.model ?? state.preferredModelId;
+      const effectiveModel = await resolveModel({
+        session,
+        state,
+        params,
+        ctx,
+        signal,
+        onActivity,
+      });
       const effectiveEffort = resolveEffectiveEffort(
         session,
         effectiveModel,
@@ -499,8 +569,23 @@ export function createClaudeExtension(
           modeBadge: formatPermissionBadge("readOnly"),
         };
       },
-      async runReview({ session, state, target, params, signal, onActivity }) {
-        const effectiveModel = params?.model ?? state.preferredModelId;
+      async runReview({
+        session,
+        state,
+        target,
+        params,
+        ctx,
+        signal,
+        onActivity,
+      }) {
+        const effectiveModel = await resolveModel({
+          session,
+          state,
+          params,
+          ctx,
+          signal,
+          onActivity,
+        });
         const effectiveEffort = resolveEffectiveEffort(
           session,
           effectiveModel,
@@ -527,118 +612,134 @@ export function createClaudeExtension(
       },
     },
     settings: {
-      title: "Claude settings",
-      description: "Sticky for this Pi session · defaults for the claude tool",
-      blockedMessage: "Configuring Claude settings",
-      buildFields(session, state) {
-        const models = session.getAvailableModels();
-        const hasModels = models.length > 0;
-        const defaultModelId = session.getDefaultModelId();
-        const agents = session.getAvailableAgents();
-        return {
-          model: question.select({
-            prompt: "Model",
+      fileName: "claude",
+      filePath: settingsPath,
+      serialize: (state) => ({
+        model: state.preferredModelId,
+        effort: state.preferredEffort,
+        permissionMode: state.permissionMode,
+        shareContext: state.shareContext,
+      }),
+      hydrate(state, data) {
+        if (typeof data.model === "string" && data.model.trim())
+          state.preferredModelId = data.model;
+        if (typeof data.effort === "string" && data.effort.trim())
+          state.preferredEffort = data.effort;
+        if (isPermissionMode(data.permissionMode))
+          state.permissionMode = data.permissionMode;
+        if (typeof data.shareContext === "boolean")
+          state.shareContext = data.shareContext;
+      },
+      getItems({ state, activeSession, lastKnownSession }) {
+        const known = activeSession ?? lastKnownSession;
+        return [
+          {
+            kind: "select",
+            id: "model",
+            label: "Model",
             description:
               "Model for Claude turns, as reported live by Claude Code.",
-            options: hasModels
-              ? models.map((model) => ({
-                  value: model.value,
-                  label:
-                    model.value === defaultModelId
-                      ? `Default (${session.getModelDisplayName(model.value)})`
-                      : (session.getModelDisplayName(model.value) ??
-                        model.value),
-                  description: model.value,
-                }))
-              : [{ value: "", label: "Default" }],
-            default:
-              state.preferredModelId ??
-              defaultModelId ??
-              models[0]?.value ??
-              "",
-            when: () => hasModels,
-          }),
-          effort: question.select({
-            prompt: "Reasoning effort",
+            searchable: true,
+            currentValue: state.preferredModelId
+              ? (known?.getModelDisplayName(state.preferredModelId) ??
+                state.preferredModelId)
+              : defaultModelLabel(known),
+            currentOptionValue: state.preferredModelId ?? DEFAULT_VALUE,
+            getCachedOptions: () =>
+              known?.getAvailableModels().length
+                ? buildModelOptions(known)
+                : undefined,
+            loadOptions: async ({ ensureSession }) =>
+              buildModelOptions(await ensureSession()),
+            onSelect(value, { state, activeSession, lastKnownSession }) {
+              const session = activeSession ?? lastKnownSession;
+              const defaultId = session?.getDefaultModelId();
+              state.preferredModelId =
+                value === DEFAULT_VALUE || value === defaultId
+                  ? undefined
+                  : value;
+              const supported = session?.findModel(
+                state.preferredModelId ?? defaultId,
+              )?.supportedEffortLevels;
+              if (
+                supported?.length &&
+                state.preferredEffort &&
+                !supported.includes(state.preferredEffort)
+              ) {
+                state.preferredEffort = undefined;
+              }
+            },
+          },
+          {
+            kind: "select",
+            id: "effort",
+            label: "Reasoning effort",
             description:
-              "How hard Claude thinks per turn. Default follows your Claude Code settings.",
-            options: buildEffortOptions(session),
-            default: state.preferredEffort ?? DEFAULT_VALUE,
-          }),
-          mode: question.select({
-            prompt: "Permission mode",
-            description: "Controls how Claude handles tool calls and planning.",
+              "Default follows your Claude Code settings. Available levels depend on the selected model.",
+            searchable: false,
+            currentValue: state.preferredEffort ?? "Default",
+            currentOptionValue: state.preferredEffort ?? DEFAULT_VALUE,
+            getCachedOptions: () =>
+              buildEffortOptions(known, state.preferredModelId),
+            loadOptions: async () =>
+              buildEffortOptions(known, state.preferredModelId),
+            onSelect(value, { state }) {
+              state.preferredEffort =
+                value === DEFAULT_VALUE ? undefined : value;
+            },
+          },
+          {
+            kind: "cycle",
+            id: "mode",
+            label: "Permission mode",
+            description:
+              "Ask prompts for approvals; Accept edits auto-approves file edits; Plan explores without edits; Read-only denies mutating tools.",
             options: PERMISSION_MODES.map((mode) => ({
               value: mode,
               label: formatPermissionMode(mode),
-              description: MODE_DESCRIPTIONS[mode],
             })),
-            default: state.permissionMode,
-          }),
-          agent: question.select({
-            prompt: "Agent",
+            currentValue: formatPermissionMode(state.permissionMode),
+            onSelect(value, { state }) {
+              if (isPermissionMode(value)) state.permissionMode = value;
+            },
+          },
+          {
+            kind: "select",
+            id: "agent",
+            label: "Agent",
             description:
-              "Agents reported live by Claude Code. Switching starts a fresh session.",
+              "Claude agent (session only — switching resets the active session).",
+            searchable: true,
+            currentValue: state.preferredAgent ?? "None",
+            currentOptionValue: state.preferredAgent ?? NO_AGENT,
+            getCachedOptions: () =>
+              known ? buildAgentOptions(known) : undefined,
+            loadOptions: async ({ ensureSession }) =>
+              buildAgentOptions(await ensureSession()),
+            async onSelect(value, { state, resetSession }) {
+              const next = value || undefined;
+              if (next !== state.preferredAgent) {
+                state.preferredAgent = next;
+                await resetSession();
+              }
+            },
+          },
+          {
+            kind: "cycle",
+            id: "shareContext",
+            label: "Share Pi conversation",
+            description:
+              "Prepend recent Pi messages (bounded and redacted) to tasks. The claude tool can override this per call.",
             options: [
-              {
-                value: NO_AGENT,
-                label: "None",
-                description: "Claude's main agent",
-              },
-              ...agents.map((agent) => ({
-                value: agent.name,
-                label: agent.name,
-                description: agent.description
-                  ? formatCompactLine(agent.description, 80)
-                  : undefined,
-              })),
+              { value: "off", label: "Off" },
+              { value: "on", label: "On" },
             ],
-            default: state.preferredAgent ?? NO_AGENT,
-          }),
-          shareContext: question.confirm({
-            prompt: "Share Pi conversation",
-            description:
-              "Prepend the recent Pi conversation (bounded, redacted) to /claude tasks. The claude tool can override this per call.",
-            yesLabel: "On",
-            noLabel: "Off",
-            default: state.shareContext,
-          }),
-        };
-      },
-      async applyValues({ values, session, state, resetSession }) {
-        const defaultModelId = session.getDefaultModelId();
-        const selectedModel =
-          typeof values.model === "string" && values.model
-            ? values.model
-            : undefined;
-        if (selectedModel) {
-          state.preferredModelId =
-            selectedModel === defaultModelId ? undefined : selectedModel;
-        }
-        const selectedEffort =
-          typeof values.effort === "string" && values.effort !== DEFAULT_VALUE
-            ? values.effort
-            : undefined;
-        const supported = session.findModel(
-          state.preferredModelId ?? defaultModelId,
-        )?.supportedEffortLevels;
-        state.preferredEffort =
-          selectedEffort &&
-          (!supported?.length || supported.includes(selectedEffort))
-            ? selectedEffort
-            : undefined;
-        if (isPermissionMode(values.mode)) {
-          state.permissionMode = values.mode;
-        }
-        const nextAgent =
-          typeof values.agent === "string" && values.agent !== NO_AGENT
-            ? values.agent
-            : undefined;
-        if (nextAgent !== state.preferredAgent) {
-          state.preferredAgent = nextAgent;
-          await resetSession();
-        }
-        state.shareContext = Boolean(values.shareContext);
+            currentValue: state.shareContext ? "On" : "Off",
+            onSelect(value, { state }) {
+              state.shareContext = value === "on";
+            },
+          },
+        ];
       },
     },
   });
