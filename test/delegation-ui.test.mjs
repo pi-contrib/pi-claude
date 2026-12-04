@@ -617,10 +617,12 @@ test("Claude settings apply immediately, discover lazily, and persist only globa
     );
     assert.equal(connect.mock.callCount(), 1);
     assert.deepEqual(JSON.parse(readFileSync(settingsPath, "utf8")), {
-      model: "sonnet",
-      effort: "max",
-      permissionMode: "ask",
-      shareContext: true,
+      claude: {
+        model: "sonnet",
+        effort: "max",
+        permissionMode: "ask",
+        shareContext: true,
+      },
     });
     await tui.lifecycle.get("session_start")({ reason: "new" });
     tui.selectQueue.push(null);
@@ -684,7 +686,7 @@ test("Claude falls back from a stale saved model in review and delegation and wa
   const dir = mkdtempSync(join(tmpdir(), "pi-claude-settings-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const settingsPath = join(dir, "claude.json");
-  writeFileSync(settingsPath, JSON.stringify({ model: "gone" }));
+  writeFileSync(settingsPath, JSON.stringify({ claude: { model: "gone" } }));
   const s = setup("rpc", { ...mockSessionOptions, settingsPath });
   t.after(() => shutdown(s));
   const review = await s.tool.execute(
