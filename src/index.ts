@@ -612,7 +612,7 @@ export function createClaudeExtension({
       },
     },
     settings: {
-      fileName: "claude",
+      namespace: "claude",
       filePath: settingsPath,
       serialize: (state) => ({
         model: state.preferredModelId,
