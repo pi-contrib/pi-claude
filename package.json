@@ -50,6 +50,6 @@
     "typescript": "5.9.3"
   },
   "dependencies": {
-    "@pi-contrib/pi-agent": "github:pi-contrib/pi-agent#790eb8a"
+    "@pi-contrib/pi-agent": "github:pi-contrib/pi-agent#f237a31"
   }
 }
